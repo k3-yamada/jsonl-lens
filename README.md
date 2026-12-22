@@ -30,3 +30,12 @@ cargo run -- /path/to/app.jsonl
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+Licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.

@@ -3,6 +3,8 @@ name = "jsonl-lens"
 version = "0.1.0"
 edition = "2024"
 description = "Fast native GPU-accelerated JSONL/NDJSON structured log inspector built with Rust and GPUI"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/k3-yamada/jsonl-lens"
 
 [dependencies]
 gpui = "0.3"
