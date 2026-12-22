@@ -6,6 +6,8 @@ use gpui::{
     prelude::*, px, rgb, uniform_list,
 };
 
+use crate::domain::query::format_field_filter_token;
+use crate::domain::timestamp::format_short_timestamp;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
 use crate::usecase::port::LogSource;
@@ -55,6 +57,7 @@ pub struct LogInspectorView {
     session: LogSession,
     search_focused: bool,
     loading: bool,
+    load_error: Option<SharedString>,
     status_message: SharedString,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
@@ -70,6 +73,7 @@ impl LogInspectorView {
             session: LogSession::new(),
             search_focused: false,
             loading: true,
+            load_error: None,
             status_message: format!("Loading {label}...").into(),
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -83,6 +87,7 @@ impl LogInspectorView {
         let source = Arc::clone(&self.source);
         let label = source.label();
         self.loading = true;
+        self.load_error = None;
         self.status_message = format!("Loading {label}...").into();
         cx.notify();
 
@@ -96,12 +101,15 @@ impl LogInspectorView {
                 match result {
                     Ok(entries) => {
                         let total = entries.len();
+                        view.load_error = None;
                         view.session.replace_entries(entries);
                         view.sync_scroll();
                         view.status_message = format!("Loaded {total} lines from {label}").into();
                     }
                     Err(err) => {
-                        view.status_message = err.into();
+                        let err_msg: SharedString = err.into();
+                        view.load_error = Some(err_msg.clone());
+                        view.status_message = err_msg;
                     }
                 }
                 cx.notify();
@@ -117,6 +125,14 @@ impl LogInspectorView {
         self.session.filtered_len()
     }
 
+    pub fn query(&self) -> &str {
+        &self.session.filter().query
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     pub fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
         self.session.set_query(query);
         self.sync_scroll();
@@ -124,11 +140,11 @@ impl LogInspectorView {
     }
 
     pub fn append_field_filter(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        let token = format!("{key}:{value}");
+        let token = format_field_filter_token(key, value);
         let existing = self.session.filter().query.trim();
         let next = if existing.is_empty() {
             token.clone()
-        } else if existing.split_whitespace().any(|t| t == token) {
+        } else if existing.contains(&token) {
             existing.to_string()
         } else {
             format!("{existing} {token}")
@@ -154,9 +170,6 @@ impl LogInspectorView {
     }
 
     fn on_select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         if self.session.select_next().is_some() {
             self.sync_scroll();
             cx.notify();
@@ -164,9 +177,6 @@ impl LogInspectorView {
     }
 
     fn on_select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         if self.session.select_prev().is_some() {
             self.sync_scroll();
             cx.notify();
@@ -174,9 +184,6 @@ impl LogInspectorView {
     }
 
     fn on_select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         if self.session.select_first().is_some() {
             self.sync_scroll();
             cx.notify();
@@ -184,9 +191,6 @@ impl LogInspectorView {
     }
 
     fn on_select_last(&mut self, _: &SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         if self.session.select_last().is_some() {
             self.sync_scroll();
             cx.notify();
@@ -194,36 +198,24 @@ impl LogInspectorView {
     }
 
     fn on_toggle_error(&mut self, _: &ToggleError, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.session.toggle_error();
         self.sync_scroll();
         cx.notify();
     }
 
     fn on_toggle_warn(&mut self, _: &ToggleWarn, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.session.toggle_warn();
         self.sync_scroll();
         cx.notify();
     }
 
     fn on_toggle_info(&mut self, _: &ToggleInfo, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.session.toggle_info();
         self.sync_scroll();
         cx.notify();
     }
 
     fn on_toggle_debug(&mut self, _: &ToggleDebug, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.session.toggle_debug();
         self.sync_scroll();
         cx.notify();
@@ -235,18 +227,12 @@ impl LogInspectorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_focused {
-            return;
-        }
         self.session.toggle_invalid_only();
         self.sync_scroll();
         cx.notify();
     }
 
     fn on_reset_filters(&mut self, _: &ResetFilters, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.session.reset_filters();
         self.sync_scroll();
         self.status_message = "Filters cleared".into();
@@ -254,7 +240,7 @@ impl LogInspectorView {
     }
 
     fn on_toggle_search(&mut self, _: &ToggleSearch, _window: &mut Window, cx: &mut Context<Self>) {
-        self.search_focused = !self.search_focused;
+        self.search_focused = true;
         cx.notify();
     }
 
@@ -264,9 +250,6 @@ impl LogInspectorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_focused {
-            return;
-        }
         if let Some(entry) = self.session.selected_entry() {
             let line = entry.line_number;
             let text = entry.pretty_json.clone();
@@ -277,9 +260,6 @@ impl LogInspectorView {
     }
 
     fn on_reload_file(&mut self, _: &ReloadFile, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused {
-            return;
-        }
         self.reload_async(cx);
     }
 
@@ -408,7 +388,7 @@ impl LogInspectorView {
             if self.search_focused {
                 "Type query (e.g. service:checkout -status:200) | Esc to exit".to_string()
             } else {
-                "Press / to filter (supports key:value and -exclude)...".to_string()
+                "Press / to filter (supports key:value, \"quotes\", -exclude)...".to_string()
             }
         } else if self.search_focused {
             format!("{}|", filter.query)
@@ -582,19 +562,27 @@ impl LogInspectorView {
     fn render_list_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let item_count = self.session.filtered_len();
         if item_count == 0 {
+            let (empty_text, color): (SharedString, u32) = if let Some(err) = &self.load_error {
+                (err.clone(), theme::RED)
+            } else if self.loading {
+                ("Loading log entries...".into(), theme::TEXT_MUTED)
+            } else {
+                (
+                    "No log lines match the active filters.".into(),
+                    theme::TEXT_MUTED,
+                )
+            };
+
             return div()
                 .flex_1()
                 .h_full()
+                .px_6()
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(if self.loading {
-                    "Loading log entries..."
-                } else {
-                    "No log lines match the active filters."
-                })
+                .text_color(rgb(color))
+                .child(empty_text)
                 .into_any_element();
         }
 
@@ -616,8 +604,8 @@ impl LogInspectorView {
                                 let ts = entry
                                     .timestamp
                                     .as_deref()
-                                    .map(short_timestamp)
-                                    .unwrap_or("—");
+                                    .map(format_short_timestamp)
+                                    .unwrap_or_else(|| "—".to_string());
                                 let target = entry.target.as_deref().unwrap_or("-");
 
                                 Some(
@@ -654,7 +642,7 @@ impl LogInspectorView {
                                                 .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_SUBTEXT))
-                                                .child(ts.to_string()),
+                                                .child(ts),
                                         )
                                         .child(LevelBadge::new(entry.level))
                                         .child(
@@ -716,6 +704,7 @@ impl LogInspectorView {
         let fields = entry.fields.clone();
         let pretty_json = entry.pretty_json.clone();
         let is_valid_json = entry.is_valid_json;
+        let has_invalid_utf8 = entry.has_invalid_utf8;
 
         div()
             .id("detail-pane")
@@ -756,6 +745,18 @@ impl LogInspectorView {
                                         .text_xs()
                                         .text_color(rgb(theme::RED))
                                         .child("Malformed JSON"),
+                                )
+                            })
+                            .when(has_invalid_utf8, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(theme::YELLOW_BG))
+                                        .text_xs()
+                                        .text_color(rgb(theme::YELLOW))
+                                        .child("Invalid UTF-8"),
                                 )
                             }),
                     )
@@ -937,7 +938,11 @@ impl Render for LogInspectorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("jsonl-lens-root")
-            .key_context("LogInspector")
+            .key_context(if self.search_focused {
+                "LogSearch"
+            } else {
+                "LogInspector"
+            })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_action(cx.listener(Self::on_select_next))
@@ -973,20 +978,12 @@ impl Render for LogInspectorView {
     }
 }
 
-fn short_timestamp(ts: &str) -> &str {
-    if let Some((_, time_part)) = ts.split_once('T') {
-        let trimmed = time_part.trim_end_matches('Z');
-        return &trimmed[..trimmed.len().min(12)];
-    }
-    &ts[..ts.len().min(12)]
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::sync::Arc;
 
-    use gpui::{AppContext, TestAppContext, VisualTestContext};
+    use gpui::{AppContext, Focusable, TestAppContext, VisualTestContext};
 
     use crate::domain::LogLevel;
     use crate::domain::parser::parse_jsonl_str;
@@ -995,7 +992,7 @@ mod tests {
     use crate::infra::stdin_source::StdinLogSource;
     use crate::presentation::inspector_view::{
         LogInspectorView, ResetFilters, SelectLast, SelectNext, SelectPrev, ToggleError,
-        ToggleInvalidOnly,
+        ToggleInvalidOnly, register_keybindings,
     };
     use crate::usecase::port::LogSource;
 
@@ -1035,6 +1032,62 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn search_accepts_all_shortcut_characters_and_restores_shortcuts_after_escape(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(register_keybindings);
+
+        let source: Arc<dyn LogSource> = Arc::new(SampleLogSource);
+        let window = cx
+            .update(|cx| {
+                let source = Arc::clone(&source);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view = cx.new(|cx| LogInspectorView::new(source, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = window.root(&mut cx).unwrap();
+
+        // Enter search mode via `/` keybinding
+        cx.simulate_keystrokes("/");
+        assert!(view.read_with(&cx, |v, _| v.search_focused));
+
+        // Type characters that overlap with shortcuts: c, g, j, k, r, 0-5, /
+        cx.simulate_input("service:checkout status:504");
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "service:checkout status:504"
+        );
+
+        // Typing `/` inside search does NOT close search mode
+        cx.simulate_input(" a/b");
+        assert!(view.read_with(&cx, |v, _| v.search_focused));
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "service:checkout status:504 a/b"
+        );
+
+        // Exit search mode via Escape, then verify shortcuts work again (`0` resets filters, `j` moves down)
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&cx, |v, _| v.search_focused));
+
+        cx.simulate_keystrokes("0");
+        assert_eq!(view.read_with(&cx, |v, _| v.query().to_string()), "");
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 12);
+
+        cx.simulate_keystrokes("j");
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(2)
+        );
+    }
+
+    #[gpui::test]
     async fn visual_action_dispatch_moves_selection_and_toggles_levels(cx: &mut TestAppContext) {
         let source: Arc<dyn LogSource> = Arc::new(SampleLogSource);
         let window = cx
@@ -1071,6 +1124,7 @@ mod tests {
             Some(12)
         );
 
+        // Hide ERROR entries (3 errors in sample data)
         cx.update(|window, cx| {
             focus.dispatch_action(&ToggleError, window, cx);
         });
@@ -1088,7 +1142,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn loads_from_file_and_stdin_sources_asynchronously(cx: &mut TestAppContext) {
+    async fn loads_from_file_and_stdin_sources_and_surfaces_errors(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join("jsonl_lens_clean_arch_test.jsonl");
         {
             let mut file = std::fs::File::create(&path).unwrap();
@@ -1124,6 +1178,19 @@ mod tests {
         assert_eq!(
             stdin_view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.clone())),
             Some("from stdin".to_string())
+        );
+
+        // Stdin error must surface in the UI instead of silently loading sample logs
+        let err_source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_error(
+            "Failed to read stdin: broken pipe",
+        ));
+        let err_view = cx.new(|cx| LogInspectorView::new(err_source, cx));
+        cx.run_until_parked();
+
+        assert_eq!(err_view.read_with(cx, |v, _| v.filtered_len()), 0);
+        assert_eq!(
+            err_view.read_with(cx, |v, _| v.load_error().map(|s| s.to_string())),
+            Some("Failed to read stdin: broken pipe".to_string())
         );
 
         let _ = std::fs::remove_file(path);

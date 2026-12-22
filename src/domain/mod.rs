@@ -1,6 +1,10 @@
 pub mod parser;
+pub mod query;
+pub mod timestamp;
 
 use serde_json::Value;
+
+use crate::domain::query::ParsedQuery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogLevel {
@@ -58,49 +62,50 @@ pub struct LogEntry {
     pub level: LogLevel,
     pub target: Option<String>,
     pub message: String,
+    /// Structured fields displayed in the detail pane (excludes only actually consumed keys).
     pub fields: Vec<(String, String)>,
+    /// All flattened original JSON key-value pairs (lowercased keys) for accurate `key:value` search.
+    pub(crate) searchable_fields: Vec<(String, String)>,
     pub raw_json: String,
     pub pretty_json: String,
     pub is_valid_json: bool,
+    pub has_invalid_utf8: bool,
     pub(crate) search_haystack: String,
 }
 
 impl LogEntry {
     pub fn matches_query(&self, query: &str) -> bool {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        trimmed.split_whitespace().all(|token| {
-            let (negated, raw) = match token.strip_prefix('-') {
-                Some(rest) if !rest.is_empty() => (true, rest),
-                _ => (false, token),
-            };
-            let needle = raw.to_ascii_lowercase();
-            let matched = if let Some((key, val)) =
-                needle.split_once(':').or_else(|| needle.split_once('='))
-                && !key.is_empty()
-                && !val.is_empty()
-            {
-                self.matches_field_query(key, val)
-            } else {
-                self.search_haystack.contains(&needle)
-            };
-            if negated { !matched } else { matched }
-        })
+        ParsedQuery::parse(query).matches(self)
     }
 
-    fn matches_field_query(&self, key: &str, val: &str) -> bool {
+    pub fn matches_parsed_query(&self, query: &ParsedQuery) -> bool {
+        query.matches(self)
+    }
+
+    pub(crate) fn matches_field_query(&self, key: &str, val: &str) -> bool {
+        // 1. Match against original JSON keys (including flattened nested keys and tracing aliases) first.
+        if self.searchable_fields.iter().any(|(k, v)| {
+            k == key && (val.is_empty() && v.is_empty() || !val.is_empty() && v.contains(val))
+        }) {
+            return true;
+        }
+
+        // 2. Fall back to normalized aliases.
+        if val.is_empty() {
+            return false;
+        }
         match key {
-            "level" | "lvl" => self.level.label().to_ascii_lowercase().contains(val),
+            "level" | "lvl" | "severity" => self.level.label().to_ascii_lowercase().contains(val),
             "target" | "service" => self
                 .target
                 .as_deref()
                 .is_some_and(|t| t.to_ascii_lowercase().contains(val)),
             "msg" | "message" => self.message.to_ascii_lowercase().contains(val),
-            _ => self.fields.iter().any(|(k, v)| {
-                k.to_ascii_lowercase() == key && v.to_ascii_lowercase().contains(val)
-            }),
+            "timestamp" | "time" | "ts" => self
+                .timestamp
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains(val)),
+            _ => false,
         }
     }
 }
@@ -161,6 +166,11 @@ impl Default for LogFilter {
 
 impl LogFilter {
     pub fn matches(&self, entry: &LogEntry) -> bool {
+        let parsed = ParsedQuery::parse(&self.query);
+        self.matches_with_parsed_query(entry, &parsed)
+    }
+
+    pub fn matches_with_parsed_query(&self, entry: &LogEntry, parsed_query: &ParsedQuery) -> bool {
         if self.only_invalid_json && entry.is_valid_json {
             return false;
         }
@@ -171,7 +181,7 @@ impl LogFilter {
             LogLevel::Debug | LogLevel::Trace => self.show_debug,
             LogLevel::Unknown => self.show_other,
         };
-        level_ok && entry.matches_query(&self.query)
+        level_ok && parsed_query.matches(entry)
     }
 
     pub fn is_default(&self) -> bool {

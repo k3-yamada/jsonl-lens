@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::domain::LogEntry;
-use crate::domain::parser::parse_jsonl_str;
+use crate::domain::parser::parse_jsonl_bytes;
 use crate::usecase::port::LogSource;
 
 pub struct FileLogSource {
@@ -24,8 +24,8 @@ impl LogSource for FileLogSource {
     }
 
     fn load_entries(&self) -> Result<Vec<LogEntry>, String> {
-        let content = std::fs::read_to_string(&self.path)
+        let bytes = std::fs::read(&self.path)
             .map_err(|err| format!("Failed to read {}: {}", self.path.display(), err))?;
-        Ok(parse_jsonl_str(&content))
+        Ok(parse_jsonl_bytes(&bytes))
     }
 }
