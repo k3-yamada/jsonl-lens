@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
@@ -6,10 +6,10 @@ use gpui::{
     prelude::*, px, rgb, uniform_list,
 };
 
-use crate::components::{KeyHint, LevelBadge, theme};
-use crate::model::{
-    LevelCounts, LogEntry, LogFilter, LogLevel, parse_jsonl_file, parse_jsonl_str, sample_jsonl,
-};
+use crate::domain::{LogEntry, LogLevel};
+use crate::presentation::components::{KeyHint, LevelBadge, theme};
+use crate::usecase::port::LogSource;
+use crate::usecase::session::LogSession;
 
 actions!(
     jsonl_lens,
@@ -51,12 +51,8 @@ pub fn register_keybindings(cx: &mut App) {
 }
 
 pub struct LogInspectorView {
-    source_path: Option<PathBuf>,
-    entries: Vec<LogEntry>,
-    filtered_indices: Vec<usize>,
-    counts: LevelCounts,
-    filter: LogFilter,
-    selected_pos: Option<usize>,
+    source: Arc<dyn LogSource>,
+    session: LogSession,
     search_focused: bool,
     loading: bool,
     status_message: SharedString,
@@ -66,77 +62,33 @@ pub struct LogInspectorView {
 }
 
 impl LogInspectorView {
-    pub fn new(source_path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let initial_entries = if source_path.is_none() {
-            parse_jsonl_str(sample_jsonl())
-        } else {
-            Vec::new()
-        };
-        let counts = LevelCounts::from_entries(&initial_entries);
-        let filtered_indices: Vec<usize> = (0..initial_entries.len()).collect();
-        let selected_pos = if filtered_indices.is_empty() {
-            None
-        } else {
-            Some(0)
-        };
-        let status_message: SharedString = if source_path.is_some() {
-            "Loading log file...".into()
-        } else {
-            "Loaded built-in sample logs (pass a .jsonl file path as CLI arg to inspect your own)"
-                .into()
-        };
-
+    /// Creates a view backed by an injected `LogSource` port and loads entries asynchronously.
+    pub fn new(source: Arc<dyn LogSource>, cx: &mut Context<Self>) -> Self {
+        let label = source.label();
         let mut view = Self {
-            source_path: source_path.clone(),
-            entries: initial_entries,
-            filtered_indices,
-            counts,
-            filter: LogFilter::default(),
-            selected_pos,
+            source,
+            session: LogSession::new(),
             search_focused: false,
-            loading: source_path.is_some(),
-            status_message,
+            loading: true,
+            status_message: format!("Loading {label}...").into(),
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
         };
-
-        if let Some(path) = source_path {
-            view.load_file_async(path, cx);
-        }
-
+        view.reload_async(cx);
         view
     }
 
-    pub fn from_entries(entries: Vec<LogEntry>, cx: &mut Context<Self>) -> Self {
-        let counts = LevelCounts::from_entries(&entries);
-        let filtered_indices: Vec<usize> = (0..entries.len()).collect();
-        let selected_pos = (!filtered_indices.is_empty()).then_some(0);
-        Self {
-            source_path: None,
-            entries,
-            filtered_indices,
-            counts,
-            filter: LogFilter::default(),
-            selected_pos,
-            search_focused: false,
-            loading: false,
-            status_message: "Ready".into(),
-            focus_handle: cx.focus_handle(),
-            scroll_handle: UniformListScrollHandle::new(),
-            _load_task: None,
-        }
-    }
-
-    pub fn load_file_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn reload_async(&mut self, cx: &mut Context<Self>) {
+        let source = Arc::clone(&self.source);
+        let label = source.label();
         self.loading = true;
-        self.source_path = Some(path.clone());
-        self.status_message = format!("Reading {}...", path.display()).into();
+        self.status_message = format!("Loading {label}...").into();
         cx.notify();
 
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { parse_jsonl_file(&path) })
+                .background_spawn(async move { source.load_entries() })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -144,10 +96,9 @@ impl LogInspectorView {
                 match result {
                     Ok(entries) => {
                         let total = entries.len();
-                        view.entries = entries;
-                        view.counts = LevelCounts::from_entries(&view.entries);
-                        view.rebuild_filtered();
-                        view.status_message = format!("Loaded {total} log lines").into();
+                        view.session.replace_entries(entries);
+                        view.sync_scroll();
+                        view.status_message = format!("Loaded {total} lines from {label}").into();
                     }
                     Err(err) => {
                         view.status_message = err.into();
@@ -159,90 +110,95 @@ impl LogInspectorView {
     }
 
     pub fn selected_entry(&self) -> Option<&LogEntry> {
-        let pos = self.selected_pos?;
-        let idx = *self.filtered_indices.get(pos)?;
-        self.entries.get(idx)
+        self.session.selected_entry()
     }
 
     pub fn filtered_len(&self) -> usize {
-        self.filtered_indices.len()
+        self.session.filtered_len()
     }
 
     pub fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
-        self.filter.query = query.into();
-        self.rebuild_filtered();
+        self.session.set_query(query);
+        self.sync_scroll();
         cx.notify();
     }
 
-    fn rebuild_filtered(&mut self) {
-        self.filtered_indices = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, entry)| self.filter.matches(entry).then_some(ix))
-            .collect();
-
-        if self.filtered_indices.is_empty() {
-            self.selected_pos = None;
+    pub fn append_field_filter(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+        let token = format!("{key}:{value}");
+        let existing = self.session.filter().query.trim();
+        let next = if existing.is_empty() {
+            token.clone()
+        } else if existing.split_whitespace().any(|t| t == token) {
+            existing.to_string()
         } else {
-            let clamped = self
-                .selected_pos
-                .unwrap_or(0)
-                .min(self.filtered_indices.len().saturating_sub(1));
-            self.selected_pos = Some(clamped);
+            format!("{existing} {token}")
+        };
+        self.session.set_query(next);
+        self.sync_scroll();
+        self.status_message = format!("Added filter `{token}`").into();
+        cx.notify();
+    }
+
+    fn sync_scroll(&self) {
+        if let Some(pos) = self.session.selected_pos() {
             self.scroll_handle
-                .scroll_to_item(clamped, ScrollStrategy::Nearest);
+                .scroll_to_item(pos, ScrollStrategy::Nearest);
         }
     }
 
     fn select_pos(&mut self, pos: usize, cx: &mut Context<Self>) {
-        if pos < self.filtered_indices.len() {
-            self.selected_pos = Some(pos);
-            self.scroll_handle
-                .scroll_to_item(pos, ScrollStrategy::Nearest);
+        if self.session.select_pos(pos).is_some() {
+            self.sync_scroll();
             cx.notify();
         }
     }
 
     fn on_select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused || self.filtered_indices.is_empty() {
+        if self.search_focused {
             return;
         }
-        let next = self
-            .selected_pos
-            .map(|p| (p + 1).min(self.filtered_indices.len() - 1))
-            .unwrap_or(0);
-        self.select_pos(next, cx);
+        if self.session.select_next().is_some() {
+            self.sync_scroll();
+            cx.notify();
+        }
     }
 
     fn on_select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused || self.filtered_indices.is_empty() {
+        if self.search_focused {
             return;
         }
-        let prev = self.selected_pos.map(|p| p.saturating_sub(1)).unwrap_or(0);
-        self.select_pos(prev, cx);
+        if self.session.select_prev().is_some() {
+            self.sync_scroll();
+            cx.notify();
+        }
     }
 
     fn on_select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused || self.filtered_indices.is_empty() {
+        if self.search_focused {
             return;
         }
-        self.select_pos(0, cx);
+        if self.session.select_first().is_some() {
+            self.sync_scroll();
+            cx.notify();
+        }
     }
 
     fn on_select_last(&mut self, _: &SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_focused || self.filtered_indices.is_empty() {
+        if self.search_focused {
             return;
         }
-        self.select_pos(self.filtered_indices.len() - 1, cx);
+        if self.session.select_last().is_some() {
+            self.sync_scroll();
+            cx.notify();
+        }
     }
 
     fn on_toggle_error(&mut self, _: &ToggleError, _window: &mut Window, cx: &mut Context<Self>) {
         if self.search_focused {
             return;
         }
-        self.filter.show_error = !self.filter.show_error;
-        self.rebuild_filtered();
+        self.session.toggle_error();
+        self.sync_scroll();
         cx.notify();
     }
 
@@ -250,8 +206,8 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        self.filter.show_warn = !self.filter.show_warn;
-        self.rebuild_filtered();
+        self.session.toggle_warn();
+        self.sync_scroll();
         cx.notify();
     }
 
@@ -259,8 +215,8 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        self.filter.show_info = !self.filter.show_info;
-        self.rebuild_filtered();
+        self.session.toggle_info();
+        self.sync_scroll();
         cx.notify();
     }
 
@@ -268,8 +224,8 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        self.filter.show_debug = !self.filter.show_debug;
-        self.rebuild_filtered();
+        self.session.toggle_debug();
+        self.sync_scroll();
         cx.notify();
     }
 
@@ -282,8 +238,8 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        self.filter.only_invalid_json = !self.filter.only_invalid_json;
-        self.rebuild_filtered();
+        self.session.toggle_invalid_only();
+        self.sync_scroll();
         cx.notify();
     }
 
@@ -291,8 +247,8 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        self.filter = LogFilter::default();
-        self.rebuild_filtered();
+        self.session.reset_filters();
+        self.sync_scroll();
         self.status_message = "Filters cleared".into();
         cx.notify();
     }
@@ -311,7 +267,7 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        if let Some(entry) = self.selected_entry() {
+        if let Some(entry) = self.session.selected_entry() {
             let line = entry.line_number;
             let text = entry.pretty_json.clone();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -324,15 +280,7 @@ impl LogInspectorView {
         if self.search_focused {
             return;
         }
-        if let Some(path) = self.source_path.clone() {
-            self.load_file_async(path, cx);
-        } else {
-            self.entries = parse_jsonl_str(sample_jsonl());
-            self.counts = LevelCounts::from_entries(&self.entries);
-            self.rebuild_filtered();
-            self.status_message = "Reloaded sample logs".into();
-            cx.notify();
-        }
+        self.reload_async(cx);
     }
 
     fn handle_key_down(
@@ -350,8 +298,8 @@ impl LogInspectorView {
                 cx.notify();
             }
             "backspace" => {
-                self.filter.query.pop();
-                self.rebuild_filtered();
+                self.session.pop_query_char();
+                self.sync_scroll();
                 cx.notify();
             }
             _ => {
@@ -360,8 +308,8 @@ impl LogInspectorView {
                     && !event.keystroke.modifiers.alt
                     && let Some(ch) = &event.keystroke.key_char
                 {
-                    self.filter.query.push_str(ch);
-                    self.rebuild_filtered();
+                    self.session.push_query_str(ch);
+                    self.sync_scroll();
                     cx.notify();
                 }
             }
@@ -369,13 +317,7 @@ impl LogInspectorView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let source_label = self
-            .source_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "sample.jsonl (built-in)".to_string());
+        let source_label = self.source.label();
 
         div()
             .h(px(46.))
@@ -429,8 +371,8 @@ impl LogInspectorView {
                             .text_color(rgb(theme::TEXT_SUBTEXT))
                             .child(format!(
                                 "Showing {} / {} lines",
-                                self.filtered_indices.len(),
-                                self.entries.len()
+                                self.session.filtered_len(),
+                                self.session.total_len()
                             )),
                     )
                     .child(
@@ -445,6 +387,7 @@ impl LogInspectorView {
                             .text_xs()
                             .text_color(rgb(theme::TEXT_PRIMARY))
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.search_focused = false;
                                 this.on_reload_file(&ReloadFile, window, cx);
                             }))
                             .child("Reload"),
@@ -454,23 +397,25 @@ impl LogInspectorView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let filter = self.session.filter();
+        let counts = self.session.counts();
         let search_border = if self.search_focused {
             theme::BLUE
         } else {
             theme::BORDER
         };
-        let search_text = if self.filter.query.is_empty() {
+        let search_text = if filter.query.is_empty() {
             if self.search_focused {
-                "Type query (e.g. service:checkout status:504) | Esc to exit".to_string()
+                "Type query (e.g. service:checkout -status:200) | Esc to exit".to_string()
             } else {
-                "Press / or click to filter (supports key:value)...".to_string()
+                "Press / to filter (supports key:value and -exclude)...".to_string()
             }
         } else if self.search_focused {
-            format!("{}|", self.filter.query)
+            format!("{}|", filter.query)
         } else {
-            self.filter.query.clone()
+            filter.query.clone()
         };
-        let search_text_color = if self.filter.query.is_empty() {
+        let search_text_color = if filter.query.is_empty() {
             theme::TEXT_MUTED
         } else {
             theme::TEXT_PRIMARY
@@ -495,8 +440,8 @@ impl LogInspectorView {
                     .child(self.render_level_pill(
                         "pill-err",
                         "ERROR",
-                        self.counts.error,
-                        self.filter.show_error,
+                        counts.error,
+                        filter.show_error,
                         theme::RED,
                         theme::RED_BG,
                         cx.listener(|this, _, window, cx| {
@@ -507,8 +452,8 @@ impl LogInspectorView {
                     .child(self.render_level_pill(
                         "pill-warn",
                         "WARN",
-                        self.counts.warn,
-                        self.filter.show_warn,
+                        counts.warn,
+                        filter.show_warn,
                         theme::YELLOW,
                         theme::YELLOW_BG,
                         cx.listener(|this, _, window, cx| {
@@ -519,8 +464,8 @@ impl LogInspectorView {
                     .child(self.render_level_pill(
                         "pill-info",
                         "INFO",
-                        self.counts.info,
-                        self.filter.show_info,
+                        counts.info,
+                        filter.show_info,
                         theme::BLUE,
                         theme::BLUE_BG,
                         cx.listener(|this, _, window, cx| {
@@ -531,8 +476,8 @@ impl LogInspectorView {
                     .child(self.render_level_pill(
                         "pill-debug",
                         "DEBUG",
-                        self.counts.debug,
-                        self.filter.show_debug,
+                        counts.debug,
+                        filter.show_debug,
                         theme::TEAL,
                         theme::TEAL_BG,
                         cx.listener(|this, _, window, cx| {
@@ -540,12 +485,12 @@ impl LogInspectorView {
                             this.on_toggle_debug(&ToggleDebug, window, cx);
                         }),
                     ))
-                    .when(self.counts.invalid_json > 0, |this| {
+                    .when(counts.invalid_json > 0, |this| {
                         this.child(self.render_level_pill(
                             "pill-invalid",
                             "INVALID JSON",
-                            self.counts.invalid_json,
-                            self.filter.only_invalid_json,
+                            counts.invalid_json,
+                            filter.only_invalid_json,
                             theme::MAUVE,
                             theme::MAUVE_BG,
                             cx.listener(|this, _, window, cx| {
@@ -554,7 +499,7 @@ impl LogInspectorView {
                             }),
                         ))
                     })
-                    .when(!self.filter.is_default(), |this| {
+                    .when(!filter.is_default(), |this| {
                         this.child(
                             div()
                                 .id("clear-filters-btn")
@@ -577,7 +522,7 @@ impl LogInspectorView {
             .child(
                 div()
                     .id("search-box")
-                    .w(px(340.))
+                    .w(px(360.))
                     .px_3()
                     .py_1()
                     .rounded_md()
@@ -635,7 +580,8 @@ impl LogInspectorView {
     }
 
     fn render_list_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.filtered_indices.is_empty() {
+        let item_count = self.session.filtered_len();
+        if item_count == 0 {
             return div()
                 .flex_1()
                 .h_full()
@@ -644,11 +590,14 @@ impl LogInspectorView {
                 .justify_center()
                 .text_sm()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("No log lines match the active filters.")
+                .child(if self.loading {
+                    "Loading log entries..."
+                } else {
+                    "No log lines match the active filters."
+                })
                 .into_any_element();
         }
 
-        let item_count = self.filtered_indices.len();
         div()
             .flex_1()
             .min_w_0()
@@ -661,10 +610,9 @@ impl LogInspectorView {
                     item_count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         range
-                            .map(|pos| {
-                                let entry_idx = this.filtered_indices[pos];
-                                let entry = &this.entries[entry_idx];
-                                let is_selected = this.selected_pos == Some(pos);
+                            .filter_map(|pos| {
+                                let entry = this.session.entry_at_filtered_pos(pos)?;
+                                let is_selected = this.session.selected_pos() == Some(pos);
                                 let ts = entry
                                     .timestamp
                                     .as_deref()
@@ -672,64 +620,68 @@ impl LogInspectorView {
                                     .unwrap_or("—");
                                 let target = entry.target.as_deref().unwrap_or("-");
 
-                                div()
-                                    .id(("log-row", pos))
-                                    .h(px(30.))
-                                    .w_full()
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .cursor_pointer()
-                                    .border_b_1()
-                                    .border_color(rgb(theme::BG_MANTLE))
-                                    .when(is_selected, |el| el.bg(rgb(theme::BG_SELECTED)))
-                                    .when(!is_selected, |el| {
-                                        el.hover(|s| s.bg(rgb(theme::BG_SURFACE0)))
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.search_focused = false;
-                                        view.select_pos(pos, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(38.))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child(format!("#{}", entry.line_number)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(96.))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_SUBTEXT))
-                                            .child(ts.to_string()),
-                                    )
-                                    .child(LevelBadge::new(entry.level))
-                                    .child(
-                                        div()
-                                            .w(px(110.))
-                                            .flex_shrink_0()
-                                            .overflow_hidden()
-                                            .text_xs()
-                                            .text_color(rgb(theme::MAUVE))
-                                            .child(target.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_xs()
-                                            .text_color(rgb(if entry.level == LogLevel::Error {
-                                                theme::RED
-                                            } else {
-                                                theme::TEXT_PRIMARY
-                                            }))
-                                            .child(entry.message.clone()),
-                                    )
+                                Some(
+                                    div()
+                                        .id(("log-row", pos))
+                                        .h(px(30.))
+                                        .w_full()
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .cursor_pointer()
+                                        .border_b_1()
+                                        .border_color(rgb(theme::BG_MANTLE))
+                                        .when(is_selected, |el| el.bg(rgb(theme::BG_SELECTED)))
+                                        .when(!is_selected, |el| {
+                                            el.hover(|s| s.bg(rgb(theme::BG_SURFACE0)))
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.search_focused = false;
+                                            view.select_pos(pos, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(38.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child(format!("#{}", entry.line_number)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(96.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgb(theme::TEXT_SUBTEXT))
+                                                .child(ts.to_string()),
+                                        )
+                                        .child(LevelBadge::new(entry.level))
+                                        .child(
+                                            div()
+                                                .w(px(110.))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .text_xs()
+                                                .text_color(rgb(theme::MAUVE))
+                                                .child(target.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_xs()
+                                                .text_color(rgb(
+                                                    if entry.level == LogLevel::Error {
+                                                        theme::RED
+                                                    } else {
+                                                        theme::TEXT_PRIMARY
+                                                    },
+                                                ))
+                                                .child(entry.message.clone()),
+                                        ),
+                                )
                             })
                             .collect()
                     }),
@@ -741,7 +693,7 @@ impl LogInspectorView {
     }
 
     fn render_detail_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(entry) = self.selected_entry() else {
+        let Some(entry) = self.session.selected_entry() else {
             return div()
                 .w(px(440.))
                 .flex_shrink_0()
@@ -869,7 +821,7 @@ impl LogInspectorView {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("STRUCTURED FIELDS"),
+                                .child("STRUCTURED FIELDS (click to filter)"),
                         )
                         .child(
                             div()
@@ -879,16 +831,29 @@ impl LogInspectorView {
                                 .border_color(rgb(theme::BORDER))
                                 .flex()
                                 .flex_col()
-                                .children(fields.into_iter().map(|(k, v)| {
+                                .children(fields.into_iter().enumerate().map(|(ix, (k, v))| {
+                                    let key_for_click = k.clone();
+                                    let val_for_click = v.clone();
                                     div()
+                                        .id(("field-row", ix))
                                         .px_3()
                                         .py_1p5()
                                         .border_b_1()
                                         .border_color(rgb(theme::BG_MANTLE))
+                                        .hover(|s| s.bg(rgb(theme::BG_SURFACE0)))
+                                        .cursor_pointer()
                                         .flex()
                                         .justify_between()
                                         .gap_3()
                                         .text_xs()
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.search_focused = false;
+                                            view.append_field_filter(
+                                                &key_for_click,
+                                                &val_for_click,
+                                                cx,
+                                            );
+                                        }))
                                         .child(
                                             div()
                                                 .text_color(rgb(theme::BLUE))
@@ -946,7 +911,7 @@ impl LogInspectorView {
                     .items_center()
                     .gap_3()
                     .child(KeyHint::new("j/k", "Move"))
-                    .child(KeyHint::new("1-4", "Levels"))
+                    .child(KeyHint::new("1-5", "Levels"))
                     .child(KeyHint::new("/", "Filter"))
                     .child(KeyHint::new("0", "Reset"))
                     .child(KeyHint::new("c", "Copy"))
@@ -1009,7 +974,6 @@ impl Render for LogInspectorView {
 }
 
 fn short_timestamp(ts: &str) -> &str {
-    // Extract HH:MM:SS.mmm from ISO-8601 strings when possible.
     if let Some((_, time_part)) = ts.split_once('T') {
         let trimmed = time_part.trim_end_matches('Z');
         return &trimmed[..trimmed.len().min(12)];
@@ -1020,14 +984,20 @@ fn short_timestamp(ts: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::Arc;
 
     use gpui::{AppContext, TestAppContext, VisualTestContext};
 
-    use crate::app::{
+    use crate::domain::LogLevel;
+    use crate::domain::parser::parse_jsonl_str;
+    use crate::infra::file_source::FileLogSource;
+    use crate::infra::sample_source::{SampleLogSource, sample_jsonl};
+    use crate::infra::stdin_source::StdinLogSource;
+    use crate::presentation::inspector_view::{
         LogInspectorView, ResetFilters, SelectLast, SelectNext, SelectPrev, ToggleError,
         ToggleInvalidOnly,
     };
-    use crate::model::{LogLevel, parse_jsonl_str, sample_jsonl};
+    use crate::usecase::port::LogSource;
 
     #[core::prelude::v1::test]
     fn parses_standard_pino_and_malformed_lines() {
@@ -1035,45 +1005,54 @@ mod tests {
         assert_eq!(entries.len(), 12);
         assert_eq!(entries[0].level, LogLevel::Info);
         assert_eq!(entries[4].level, LogLevel::Error);
-        assert_eq!(entries[6].level, LogLevel::Warn); // pino numeric 40
-        assert_eq!(entries[7].level, LogLevel::Error); // pino numeric 50
+        assert_eq!(entries[6].level, LogLevel::Warn);
+        assert_eq!(entries[7].level, LogLevel::Error);
         assert!(!entries[9].is_valid_json);
     }
 
     #[gpui::test]
-    fn filters_by_query_and_structured_field(cx: &mut TestAppContext) {
-        let view = cx.new(|cx| LogInspectorView::new(None, cx));
+    fn filters_by_structured_field_and_negation(cx: &mut TestAppContext) {
+        let source: Arc<dyn LogSource> = Arc::new(SampleLogSource);
+        let view = cx.new(|cx| LogInspectorView::new(source, cx));
+        cx.run_until_parked();
 
         view.update(cx, |v, cx| v.set_query("service:checkout", cx));
         assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 2);
 
-        view.update(cx, |v, cx| v.set_query("status:504 retryable:true", cx));
+        // Negation filter excludes ERROR entries
+        view.update(cx, |v, cx| v.set_query("service:checkout -level:error", cx));
         assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 1);
-        let msg = view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.clone()));
         assert_eq!(
-            msg.as_deref(),
-            Some("Upstream gateway timeout after 3 retries")
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.clone())),
+            Some("Order created".to_string())
         );
+
+        // Clicking a field appends key:value token
+        view.update(cx, |v, cx| {
+            v.append_field_filter("region", "ap-northeast-1", cx)
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 1);
     }
 
     #[gpui::test]
     async fn visual_action_dispatch_moves_selection_and_toggles_levels(cx: &mut TestAppContext) {
+        let source: Arc<dyn LogSource> = Arc::new(SampleLogSource);
         let window = cx
             .update(|cx| {
-                cx.open_window(Default::default(), |_, cx| {
-                    cx.new(|cx| LogInspectorView::new(None, cx))
+                let source = Arc::clone(&source);
+                cx.open_window(Default::default(), move |_, cx| {
+                    cx.new(|cx| LogInspectorView::new(source, cx))
                 })
             })
             .await
             .unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
         let view = window.root(&mut cx).unwrap();
 
         let focus = view.read_with(&cx, |v, _| v.focus_handle.clone());
-        let initial_len = view.read_with(&cx, |v, _| v.filtered_len());
-        assert_eq!(initial_len, 12);
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 12);
 
-        // Move selection down twice, then up once
         cx.update(|window, cx| {
             focus.dispatch_action(&SelectNext, window, cx);
             focus.dispatch_action(&SelectNext, window, cx);
@@ -1084,7 +1063,6 @@ mod tests {
             Some(2)
         );
 
-        // Jump to last line
         cx.update(|window, cx| {
             focus.dispatch_action(&SelectLast, window, cx);
         });
@@ -1093,19 +1071,16 @@ mod tests {
             Some(12)
         );
 
-        // Hide ERROR entries (3 errors in sample data)
         cx.update(|window, cx| {
             focus.dispatch_action(&ToggleError, window, cx);
         });
         assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 9);
 
-        // Toggle invalid-only filter (1 malformed line)
         cx.update(|window, cx| {
             focus.dispatch_action(&ToggleInvalidOnly, window, cx);
         });
         assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
 
-        // Reset filters back to all 12 entries
         cx.update(|window, cx| {
             focus.dispatch_action(&ResetFilters, window, cx);
         });
@@ -1113,8 +1088,8 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn loads_jsonl_file_asynchronously(cx: &mut TestAppContext) {
-        let path = std::env::temp_dir().join("jsonl_lens_test_sample.jsonl");
+    async fn loads_from_file_and_stdin_sources_asynchronously(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("jsonl_lens_clean_arch_test.jsonl");
         {
             let mut file = std::fs::File::create(&path).unwrap();
             writeln!(
@@ -1129,15 +1104,26 @@ mod tests {
             .unwrap();
         }
 
-        let view = cx.new(|cx| LogInspectorView::new(Some(path.clone()), cx));
+        let file_source: Arc<dyn LogSource> = Arc::new(FileLogSource::new(path.clone()));
+        let file_view = cx.new(|cx| LogInspectorView::new(file_source, cx));
         cx.run_until_parked();
 
-        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 2);
+        assert_eq!(file_view.read_with(cx, |v, _| v.filtered_len()), 2);
         assert_eq!(
-            view.read_with(cx, |v, _| v
-                .selected_entry()
-                .map(|e| e.message.as_str().to_string())),
+            file_view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.clone())),
             Some("disk full".to_string())
+        );
+
+        let stdin_source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_string(
+            r#"{"level":"WARN","service":"pipe","message":"from stdin"}"#.to_string(),
+        ));
+        let stdin_view = cx.new(|cx| LogInspectorView::new(stdin_source, cx));
+        cx.run_until_parked();
+
+        assert_eq!(stdin_view.read_with(cx, |v, _| v.filtered_len()), 1);
+        assert_eq!(
+            stdin_view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.clone())),
+            Some("from stdin".to_string())
         );
 
         let _ = std::fs::remove_file(path);

@@ -2,7 +2,7 @@ use gpui::{
     App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px, rgb,
 };
 
-use crate::model::LogLevel;
+use crate::domain::LogLevel;
 
 /// Catppuccin Mocha inspired palette for crisp dark-mode log inspection.
 pub mod theme {

@@ -8,11 +8,25 @@ Modern backend services (`tracing`, `pino`, `zap`, `slog`), containers, and AI c
 
 **JSONL Lens** solves this with:
 - **120 FPS virtualized scrolling** via GPUI's `uniform_list`
-- **Asynchronous file parsing** on GPUI's background executor (`cx.background_spawn`)
+- **Asynchronous loading** on GPUI's background executor (`cx.background_spawn`)
+- **Multiple input sources**: local file path, piped `stdin` (`docker logs app | jsonl-lens`), or built-in sample logs
 - **Automatic schema normalization** across common timestamp, level (including `pino` numeric levels `10`–`50`), service/target, and message fields
 - **Malformed JSON isolation** so raw `stderr` lines aren't lost and can be filtered with one key (`5`)
-- **Structured field search** supporting multi-term AND queries and `key:value` / `key=value` syntax (e.g. `service:checkout status:504`)
-- **Keyboard-first workflow** (`j`/`k` navigation, `1`–`5` filter toggles, `/` search, `0` reset, `c` copy formatted JSON, `r` reload)
+- **Structured & negation search** supporting multi-term AND queries, `key:value` / `key=value`, and `-exclude` syntax (e.g. `service:checkout -level:info`), plus click-to-filter on structured fields in the detail pane
+- **Keyboard-first workflow** (`j`/`k` navigation, `g`/`G` top/bottom, `1`–`5` filter toggles, `/` search, `0` reset, `c` copy formatted JSON, `r` reload)
+
+## Architecture (Clean Architecture)
+
+Dependencies strictly point inward (`presentation` / `infra` → `usecase` → `domain`):
+
+```text
+src/
+├── domain/        # Pure entities, value objects, and JSONL parser (no I/O, no GPUI)
+├── usecase/       # LogSource outbound port trait and UI-independent LogSession state machine
+├── infra/         # LogSource adapters: FileLogSource, StdinLogSource, SampleLogSource
+├── presentation/  # GPUI view, RenderOnce components, theme, and keybindings
+└── main.rs        # Composition root (CLI / stdin detection and dependency injection)
+```
 
 ## Usage
 
@@ -22,13 +36,17 @@ cargo run
 
 # Inspect a local .jsonl / .ndjson file
 cargo run -- /path/to/app.jsonl
+
+# Pipe logs from stdin
+cat /path/to/app.jsonl | cargo run
 ```
 
 ## Testing
 
 ```bash
-cargo test --all-targets
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
 ## License
