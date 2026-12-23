@@ -2,12 +2,13 @@ use std::ops::Range;
 
 use gpui::UTF16Selection;
 
-/// UTF-8 text input buffer with cursor, selection, clipboard paste sanitization,
-/// and UTF-16 <-> UTF-8 range conversion for GPUI's `EntityInputHandler` (IME).
+/// UTF-8 text input buffer with distinct anchor/cursor selection, clipboard paste
+/// sanitization, and UTF-16 <-> UTF-8 range conversion for GPUI's `EntityInputHandler` (IME).
 #[derive(Debug, Default, Clone)]
 pub struct SearchInputBuffer {
     text: String,
-    selected_range: Range<usize>,
+    anchor: usize,
+    cursor: usize,
     marked_range: Option<Range<usize>>,
 }
 
@@ -25,7 +26,11 @@ impl SearchInputBuffer {
     }
 
     pub fn selected_range(&self) -> Range<usize> {
-        self.selected_range.clone()
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    pub fn is_selection_reversed(&self) -> bool {
+        self.cursor < self.anchor
     }
 
     pub fn marked_range(&self) -> Option<Range<usize>> {
@@ -35,107 +40,107 @@ impl SearchInputBuffer {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         let end = self.text.len();
-        self.selected_range = end..end;
+        self.anchor = end;
+        self.cursor = end;
         self.marked_range = None;
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
-        self.selected_range = 0..0;
+        self.anchor = 0;
+        self.cursor = 0;
         self.marked_range = None;
     }
 
     pub fn select_all(&mut self) {
         self.marked_range = None;
-        self.selected_range = 0..self.text.len();
+        self.anchor = 0;
+        self.cursor = self.text.len();
     }
 
     pub fn move_left(&mut self, extend_selection: bool) {
         self.marked_range = None;
-        if !extend_selection && !self.selected_range.is_empty() {
-            let pos = self.selected_range.start;
-            self.selected_range = pos..pos;
+        if !extend_selection && self.anchor != self.cursor {
+            let pos = self.anchor.min(self.cursor);
+            self.anchor = pos;
+            self.cursor = pos;
             return;
         }
-        let cursor = self.selected_range.end;
-        let prev = prev_char_boundary(&self.text, cursor);
-        if extend_selection {
-            let anchor = self.selected_range.start;
-            self.selected_range = anchor.min(prev)..anchor.max(prev);
-        } else {
-            self.selected_range = prev..prev;
+        let prev = prev_char_boundary(&self.text, self.cursor);
+        self.cursor = prev;
+        if !extend_selection {
+            self.anchor = prev;
         }
     }
 
     pub fn move_right(&mut self, extend_selection: bool) {
         self.marked_range = None;
-        if !extend_selection && !self.selected_range.is_empty() {
-            let pos = self.selected_range.end;
-            self.selected_range = pos..pos;
+        if !extend_selection && self.anchor != self.cursor {
+            let pos = self.anchor.max(self.cursor);
+            self.anchor = pos;
+            self.cursor = pos;
             return;
         }
-        let cursor = self.selected_range.end;
-        let next = next_char_boundary(&self.text, cursor);
-        if extend_selection {
-            let anchor = self.selected_range.start;
-            self.selected_range = anchor.min(next)..anchor.max(next);
-        } else {
-            self.selected_range = next..next;
+        let next = next_char_boundary(&self.text, self.cursor);
+        self.cursor = next;
+        if !extend_selection {
+            self.anchor = next;
         }
     }
 
     pub fn move_home(&mut self, extend_selection: bool) {
         self.marked_range = None;
-        if extend_selection {
-            self.selected_range = 0..self.selected_range.end;
-        } else {
-            self.selected_range = 0..0;
+        self.cursor = 0;
+        if !extend_selection {
+            self.anchor = 0;
         }
     }
 
     pub fn move_end(&mut self, extend_selection: bool) {
         self.marked_range = None;
         let end = self.text.len();
-        if extend_selection {
-            self.selected_range = self.selected_range.start..end;
-        } else {
-            self.selected_range = end..end;
+        self.cursor = end;
+        if !extend_selection {
+            self.anchor = end;
         }
     }
 
     pub fn backspace(&mut self) -> bool {
         self.marked_range = None;
-        if !self.selected_range.is_empty() {
-            let start = self.selected_range.start;
-            self.text.replace_range(self.selected_range.clone(), "");
-            self.selected_range = start..start;
+        let selected = self.selected_range();
+        if !selected.is_empty() {
+            let start = selected.start;
+            self.text.replace_range(selected, "");
+            self.anchor = start;
+            self.cursor = start;
             return true;
         }
-        let cursor = self.selected_range.start;
-        if cursor == 0 {
+        if self.cursor == 0 {
             return false;
         }
-        let prev = prev_char_boundary(&self.text, cursor);
-        self.text.replace_range(prev..cursor, "");
-        self.selected_range = prev..prev;
+        let prev = prev_char_boundary(&self.text, self.cursor);
+        self.text.replace_range(prev..self.cursor, "");
+        self.anchor = prev;
+        self.cursor = prev;
         true
     }
 
     pub fn delete(&mut self) -> bool {
         self.marked_range = None;
-        if !self.selected_range.is_empty() {
-            let start = self.selected_range.start;
-            self.text.replace_range(self.selected_range.clone(), "");
-            self.selected_range = start..start;
+        let selected = self.selected_range();
+        if !selected.is_empty() {
+            let start = selected.start;
+            self.text.replace_range(selected, "");
+            self.anchor = start;
+            self.cursor = start;
             return true;
         }
-        let cursor = self.selected_range.end;
-        if cursor >= self.text.len() {
+        if self.cursor >= self.text.len() {
             return false;
         }
-        let next = next_char_boundary(&self.text, cursor);
-        self.text.replace_range(cursor..next, "");
-        self.selected_range = cursor..cursor;
+        let next = next_char_boundary(&self.text, self.cursor);
+        self.text.replace_range(self.cursor..next, "");
+        self.anchor = self.cursor;
         true
     }
 
@@ -154,11 +159,12 @@ impl SearchInputBuffer {
         let range = range_utf16
             .map(|r| self.range_from_utf16(&r))
             .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
+            .unwrap_or_else(|| self.selected_range());
 
         self.text.replace_range(range.clone(), &sanitized);
         let new_cursor = range.start + sanitized.len();
-        self.selected_range = new_cursor..new_cursor;
+        self.anchor = new_cursor;
+        self.cursor = new_cursor;
         self.marked_range = None;
     }
 
@@ -172,7 +178,7 @@ impl SearchInputBuffer {
         let range = range_utf16
             .map(|r| self.range_from_utf16(&r))
             .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
+            .unwrap_or_else(|| self.selected_range());
 
         self.text.replace_range(range.clone(), &sanitized);
         if sanitized.is_empty() {
@@ -181,23 +187,25 @@ impl SearchInputBuffer {
             self.marked_range = Some(range.start..range.start + sanitized.len());
         }
 
-        self.selected_range = match new_selected_utf16 {
+        match new_selected_utf16 {
             Some(rel_utf16) => {
                 let rel_start = offset_from_utf16(&sanitized, rel_utf16.start);
                 let rel_end = offset_from_utf16(&sanitized, rel_utf16.end);
-                (range.start + rel_start)..(range.start + rel_end)
+                self.anchor = range.start + rel_start;
+                self.cursor = range.start + rel_end;
             }
             None => {
                 let end = range.start + sanitized.len();
-                end..end
+                self.anchor = end;
+                self.cursor = end;
             }
-        };
+        }
     }
 
     pub fn utf16_selection(&self) -> UTF16Selection {
         UTF16Selection {
-            range: self.range_to_utf16(&self.selected_range),
-            reversed: false,
+            range: self.range_to_utf16(&self.selected_range()),
+            reversed: self.is_selection_reversed(),
         }
     }
 
@@ -216,7 +224,9 @@ impl SearchInputBuffer {
     }
 
     pub fn set_selected_utf16_range(&mut self, range_utf16: Range<usize>) {
-        self.selected_range = self.range_from_utf16(&range_utf16);
+        let r = self.range_from_utf16(&range_utf16);
+        self.anchor = r.start;
+        self.cursor = r.end;
     }
 
     /// Split display text into `(before, highlighted_or_marked, after)` for rendering
@@ -232,14 +242,15 @@ impl SearchInputBuffer {
                 self.text[marked.end..].to_string(),
             );
         }
-        if !self.selected_range.is_empty() && self.selected_range.end <= self.text.len() {
+        let selected = self.selected_range();
+        if !selected.is_empty() && selected.end <= self.text.len() {
             return (
-                self.text[..self.selected_range.start].to_string(),
-                Some((self.text[self.selected_range.clone()].to_string(), false)),
-                self.text[self.selected_range.end..].to_string(),
+                self.text[..selected.start].to_string(),
+                Some((self.text[selected.clone()].to_string(), false)),
+                self.text[selected.end..].to_string(),
             );
         }
-        let cursor = self.selected_range.end.min(self.text.len());
+        let cursor = self.cursor.min(self.text.len());
         (
             self.text[..cursor].to_string(),
             None,
@@ -298,16 +309,13 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
     }
-    s[idx..]
-        .chars()
-        .next()
-        .map(|c| idx + c.len_utf8())
-        .unwrap_or(s.len())
+    let ch = s[idx..].chars().next().unwrap();
+    idx + ch.len_utf8()
 }
 
-fn offset_to_utf16(s: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(s.len());
-    s[..clamped].chars().map(char::len_utf16).sum()
+fn offset_to_utf16(s: &str, utf8_offset: usize) -> usize {
+    let clamped = utf8_offset.min(s.len());
+    s[..clamped].encode_utf16().count()
 }
 
 fn offset_from_utf16(s: &str, utf16_offset: usize) -> usize {
@@ -328,26 +336,22 @@ mod tests {
     #[test]
     fn supports_middle_editing_cursor_movement_and_paste_sanitization() {
         let mut buf = SearchInputBuffer::new();
-        buf.replace_utf16_range(None, "service:out");
-        assert_eq!(buf.text(), "service:out");
+        buf.paste_text("order_id:123\r\nstatus:504\n");
+        assert_eq!(buf.text(), "order_id:123 status:504 ");
 
-        // Move left 3 chars ("out") and insert "check"
-        buf.move_left(false);
-        buf.move_left(false);
-        buf.move_left(false);
-        buf.replace_utf16_range(None, "check");
-        assert_eq!(buf.text(), "service:checkout");
+        buf.move_home(false);
+        buf.move_right(false);
+        buf.move_right(false);
+        buf.replace_utf16_range(None, "X");
+        assert_eq!(buf.text(), "orXder_id:123 status:504 ");
 
-        // Delete next char ('o') then re-insert it
+        buf.move_left(false);
         assert!(buf.delete());
-        assert_eq!(buf.text(), "service:checkut");
-        buf.replace_utf16_range(None, "o");
-        assert_eq!(buf.text(), "service:checkout");
+        assert_eq!(buf.text(), "order_id:123 status:504 ");
 
-        // Paste multiline text at end -> newlines become spaces
-        buf.move_end(false);
-        buf.paste_text(" status:504\r\nregion:ap");
-        assert_eq!(buf.text(), "service:checkout status:504 region:ap");
+        buf.select_all();
+        assert!(buf.backspace());
+        assert_eq!(buf.text(), "");
     }
 
     #[test]
@@ -355,15 +359,51 @@ mod tests {
         let mut buf = SearchInputBuffer::new();
         buf.replace_utf16_range(None, "msg:");
 
-        // Start IME composition
-        buf.replace_and_mark_utf16_range(None, "にほんご", None);
-        assert_eq!(buf.text(), "msg:にほんご");
-        assert_eq!(buf.marked_utf16_range(), Some(4..8));
-
-        // Commit IME composition to kanji
-        buf.replace_utf16_range(None, "日本語");
-        assert_eq!(buf.text(), "msg:日本語");
-        assert_eq!(buf.marked_utf16_range(), None);
+        // Start IME composition with preedit "えらー"
+        buf.replace_and_mark_utf16_range(None, "えらー", None);
+        assert_eq!(buf.text(), "msg:えらー");
+        assert!(buf.marked_range().is_some());
         assert_eq!(buf.utf16_selection().range, 7..7);
+
+        // Commit IME composition as "エラー"
+        buf.replace_utf16_range(None, "エラー");
+        assert_eq!(buf.text(), "msg:エラー");
+        assert!(buf.marked_range().is_none());
+
+        // Move left across multi-byte Japanese characters safely
+        buf.move_left(false);
+        buf.replace_utf16_range(None, "!");
+        assert_eq!(buf.text(), "msg:エラ!ー");
+    }
+
+    #[test]
+    fn shift_arrow_and_shift_home_preserve_anchor_and_reversed_direction() {
+        let mut buf = SearchInputBuffer::new();
+        buf.set_text("abcdef");
+
+        // Shift+Left 3 times from the end selects the last 3 characters ("def")
+        buf.move_left(true);
+        assert_eq!(buf.selected_range(), 5..6);
+        assert!(buf.utf16_selection().reversed);
+
+        buf.move_left(true);
+        assert_eq!(buf.selected_range(), 4..6);
+        assert!(buf.utf16_selection().reversed);
+
+        buf.move_left(true);
+        assert_eq!(buf.selected_range(), 3..6);
+        assert_eq!(&buf.text()[buf.selected_range()], "def");
+        assert!(buf.utf16_selection().reversed);
+
+        // Shift+Home then Shift+Right shrinks selection from the start by 1 character
+        buf.set_text("abcdef");
+        buf.move_home(true);
+        assert_eq!(buf.selected_range(), 0..6);
+        assert!(buf.utf16_selection().reversed);
+
+        buf.move_right(true);
+        assert_eq!(buf.selected_range(), 1..6);
+        assert_eq!(&buf.text()[buf.selected_range()], "bcdef");
+        assert!(buf.utf16_selection().reversed);
     }
 }

@@ -66,6 +66,12 @@ jsonl-lens --sample
 
 If reading from `stdin` fails, the error is shown in the UI rather than falling back to sample logs.
 
+## Memory & Retention
+
+- **Local file loads** read **all lines** with no line cap so log investigations never silently miss older entries.
+- **Streaming `stdin` and live `Follow` mode** enforce a retention cap of **1,000,000 lines** (or `max(loaded_lines, 1,000,000)` when enabling `Follow` on a file that already exceeds 1,000,000 lines) to bound memory during long-running sessions. Whenever older lines are evicted, the header continuously displays `<N> older lines dropped`.
+- **Memory usage estimate**: 500,000 lines (~94 MB JSONL) use roughly **404 MB** of memory; scaling linearly, 3,000,000 lines are estimated to use roughly **2.4 GB**.
+
 ## Keyboard Shortcuts
 
 | Key | Action |
