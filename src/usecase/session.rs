@@ -106,6 +106,19 @@ impl LogSession {
             .and_then(|pos| self.entry_at_filtered_pos(pos))
     }
 
+    /// Collect all currently filtered entries as verbatim raw JSONL lines
+    /// separated by newlines (preserving original formatting, large numbers, and duplicate keys).
+    pub fn filtered_raw_lines_jsonl(&self) -> String {
+        let mut out = String::new();
+        for &idx in &self.filtered_indices {
+            if let Some(entry) = self.entries.get(idx) {
+                out.push_str(&entry.raw_json);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     pub fn select_pos(&mut self, pos: usize) -> Option<usize> {
         let entry_idx = *self.filtered_indices.get(pos)?;
         self.selected_entry_idx = Some(entry_idx);

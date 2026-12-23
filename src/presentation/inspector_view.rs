@@ -9,7 +9,7 @@ use gpui::{
 use crate::domain::timestamp::format_short_timestamp;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
-use crate::usecase::port::LogSource;
+use crate::usecase::port::{LogExporter, LogSource};
 use crate::usecase::session::{LogSession, filter_entries};
 
 const ASYNC_FILTER_THRESHOLD: usize = 2_000;
@@ -31,6 +31,9 @@ actions!(
         ResetFilters,
         ToggleSearch,
         CopySelectedJson,
+        CopyRawLine,
+        CopyFilteredLines,
+        ExportFiltered,
         ReloadFile,
     ]
 );
@@ -53,12 +56,16 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("0", ResetFilters, Some("LogInspector")),
         KeyBinding::new("/", ToggleSearch, Some("LogInspector")),
         KeyBinding::new("c", CopySelectedJson, Some("LogInspector")),
+        KeyBinding::new("shift-c", CopyRawLine, Some("LogInspector")),
+        KeyBinding::new("e", ExportFiltered, Some("LogInspector")),
+        KeyBinding::new("shift-e", CopyFilteredLines, Some("LogInspector")),
         KeyBinding::new("r", ReloadFile, Some("LogInspector")),
     ]);
 }
 
 pub struct LogInspectorView {
     source: Arc<dyn LogSource>,
+    exporter: Option<Arc<dyn LogExporter>>,
     session: LogSession,
     search_focused: bool,
     loading: bool,
@@ -77,6 +84,7 @@ impl LogInspectorView {
         let label = source.label();
         let mut view = Self {
             source,
+            exporter: None,
             session: LogSession::new(),
             search_focused: false,
             loading: true,
@@ -90,6 +98,11 @@ impl LogInspectorView {
         };
         view.reload_async(cx);
         view
+    }
+
+    pub fn with_exporter(mut self, exporter: Arc<dyn LogExporter>) -> Self {
+        self.exporter = Some(exporter);
+        self
     }
 
     pub fn reload_async(&mut self, cx: &mut Context<Self>) {
@@ -294,9 +307,72 @@ impl LogInspectorView {
             let line = entry.line_number;
             let text = entry.format_pretty_json();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_message = format!("Copied line #{line} JSON to clipboard").into();
+            self.status_message = format!("Copied line #{line} formatted JSON").into();
             cx.notify();
         }
+    }
+
+    fn on_copy_raw_line(&mut self, _: &CopyRawLine, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.session.selected_entry() {
+            let line = entry.line_number;
+            let text = entry.raw_json.to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_message = format!("Copied line #{line} raw JSONL").into();
+            cx.notify();
+        }
+    }
+
+    fn on_copy_filtered_lines(
+        &mut self,
+        _: &CopyFilteredLines,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.session.filtered_len();
+        if count == 0 {
+            self.status_message = "No filtered lines to copy".into();
+            cx.notify();
+            return;
+        }
+        let content = self.session.filtered_raw_lines_jsonl();
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        self.status_message = format!("Copied {count} filtered raw lines to clipboard").into();
+        cx.notify();
+    }
+
+    fn on_export_filtered(
+        &mut self,
+        _: &ExportFiltered,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.session.filtered_len();
+        if count == 0 {
+            self.status_message = "No filtered lines to export".into();
+            cx.notify();
+            return;
+        }
+        let Some(exporter) = self.exporter.as_ref().map(Arc::clone) else {
+            self.status_message = "Export is not configured".into();
+            cx.notify();
+            return;
+        };
+        let content = self.session.filtered_raw_lines_jsonl();
+        match exporter.export_jsonl(&content) {
+            Ok(dest) => {
+                self.status_message = format!("Exported {count} lines to {dest}").into();
+            }
+            Err(err) => {
+                self.status_message = err.into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn copy_field_value(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+        self.status_message = format!("Copied `{key}` value to clipboard").into();
+        cx.notify();
     }
 
     fn on_reload_file(&mut self, _: &ReloadFile, _window: &mut Window, cx: &mut Context<Self>) {
@@ -400,6 +476,23 @@ impl LogInspectorView {
                                 self.session.filtered_len(),
                                 self.session.total_len()
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("export-btn")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(theme::BG_SURFACE0))
+                            .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.search_focused = false;
+                                this.on_export_filtered(&ExportFiltered, window, cx);
+                            }))
+                            .child("Export"),
                     )
                     .child(
                         div()
@@ -862,20 +955,43 @@ impl LogInspectorView {
                     )
                     .child(
                         div()
-                            .id("copy-json-btn")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(theme::BG_SURFACE0))
-                            .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.search_focused = false;
-                                this.on_copy_selected(&CopySelectedJson, window, cx);
-                            }))
-                            .child("Copy JSON"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("copy-raw-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(theme::BG_SURFACE0))
+                                    .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_focused = false;
+                                        this.on_copy_raw_line(&CopyRawLine, window, cx);
+                                    }))
+                                    .child("Copy Raw"),
+                            )
+                            .child(
+                                div()
+                                    .id("copy-json-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(theme::BG_SURFACE0))
+                                    .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_focused = false;
+                                        this.on_copy_selected(&CopySelectedJson, window, cx);
+                                    }))
+                                    .child("Copy JSON"),
+                            ),
                     ),
             )
             .child(
@@ -922,7 +1038,7 @@ impl LogInspectorView {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("STRUCTURED FIELDS (click to filter)"),
+                                .child("STRUCTURED FIELDS (click: filter, Alt+click: copy value)"),
                         )
                         .child(
                             div()
@@ -947,14 +1063,24 @@ impl LogInspectorView {
                                         .justify_between()
                                         .gap_3()
                                         .text_xs()
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.search_focused = false;
-                                            view.append_field_filter(
-                                                &key_for_click,
-                                                &val_for_click,
-                                                cx,
-                                            );
-                                        }))
+                                        .on_click(cx.listener(
+                                            move |view, event: &gpui::ClickEvent, _, cx| {
+                                                view.search_focused = false;
+                                                if event.modifiers().alt {
+                                                    view.copy_field_value(
+                                                        &key_for_click,
+                                                        &val_for_click,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    view.append_field_filter(
+                                                        &key_for_click,
+                                                        &val_for_click,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .text_color(rgb(theme::BLUE))
@@ -1016,7 +1142,8 @@ impl LogInspectorView {
                     .child(KeyHint::new("Alt+Click", "Solo"))
                     .child(KeyHint::new("/", "Filter"))
                     .child(KeyHint::new("0", "Reset"))
-                    .child(KeyHint::new("c", "Copy"))
+                    .child(KeyHint::new("c/C", "Copy/Raw"))
+                    .child(KeyHint::new("e/E", "Export"))
                     .child(KeyHint::new("r", "Reload")),
             )
             .child(
@@ -1060,6 +1187,9 @@ impl Render for LogInspectorView {
             .on_action(cx.listener(Self::on_reset_filters))
             .on_action(cx.listener(Self::on_toggle_search))
             .on_action(cx.listener(Self::on_copy_selected))
+            .on_action(cx.listener(Self::on_copy_raw_line))
+            .on_action(cx.listener(Self::on_copy_filtered_lines))
+            .on_action(cx.listener(Self::on_export_filtered))
             .on_action(cx.listener(Self::on_reload_file))
             .size_full()
             .bg(rgb(theme::BG_BASE))
@@ -1370,5 +1500,61 @@ mod tests {
             view.read_with(cx, |v, _| v.selected_entry().map(|e| e.message.to_string())),
             Some("req 2990".to_string())
         );
+    }
+
+    #[gpui::test]
+    async fn raw_copy_preserves_original_line_and_export_reopens_cleanly(cx: &mut TestAppContext) {
+        use crate::infra::file_exporter::FileLogExporter;
+        use crate::presentation::inspector_view::{CopyRawLine, ExportFiltered};
+
+        let original_line = r#"{"z":1,"a":12345678901234567890123,"f":1.10,"a2":1,"a2":2}"#;
+        let second_line = r#"{"level":"INFO","msg":"filtered out"}"#;
+        let export_path = std::env::temp_dir().join("jsonl_lens_export_roundtrip_test.jsonl");
+
+        let source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_string(format!(
+            "  {original_line}  \n{second_line}\n"
+        )));
+        let exporter: Arc<dyn crate::usecase::port::LogExporter> =
+            Arc::new(FileLogExporter::with_path(export_path.clone()));
+
+        let window = cx
+            .update(|cx| {
+                let source = Arc::clone(&source);
+                let exporter = Arc::clone(&exporter);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view =
+                        cx.new(|cx| LogInspectorView::new(source, cx).with_exporter(exporter));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = window.root(&mut cx).unwrap();
+
+        let focus = view.read_with(&cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| {
+            focus.dispatch_action(&CopyRawLine, window, cx);
+        });
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(original_line));
+
+        // Filter to only the first line, export to JSONL, and reopen via FileLogSource
+        view.update(&mut cx, |v, cx| v.set_query("12345678901234567890123", cx));
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
+
+        cx.update(|window, cx| {
+            focus.dispatch_action(&ExportFiltered, window, cx);
+        });
+
+        let reopened = FileLogSource::new(export_path.clone())
+            .load_entries()
+            .unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened[0].raw_json.as_ref(), original_line);
+
+        let _ = std::fs::remove_file(export_path);
     }
 }
