@@ -36,6 +36,12 @@ pub trait LogSource: Send + Sync + 'static {
         false
     }
 
+    /// Whether this source supports reloading after the initial load
+    /// (false for non-regular files such as named pipes / FIFOs, and streaming stdin).
+    fn supports_reload(&self) -> bool {
+        !self.is_streaming()
+    }
+
     /// Start a background streaming receiver if `is_streaming()` is true.
     fn start_stream(&self) -> Option<Receiver<LogUpdate>> {
         None

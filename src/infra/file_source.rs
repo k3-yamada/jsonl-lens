@@ -71,6 +71,7 @@ fn parse_full_and_update_cursor(
 pub struct FileLogSource {
     path: PathBuf,
     is_regular_file: AtomicBool,
+    has_loaded: AtomicBool,
     cursor: Mutex<FollowCursor>,
 }
 
@@ -82,6 +83,7 @@ impl FileLogSource {
         Self {
             path,
             is_regular_file: AtomicBool::new(is_regular),
+            has_loaded: AtomicBool::new(false),
             cursor: Mutex::new(FollowCursor {
                 offset: 0,
                 next_line: 1,
@@ -103,6 +105,25 @@ impl LogSource for FileLogSource {
     }
 
     fn load_entries(&self) -> Result<Vec<LogEntry>, String> {
+        if self.has_loaded.load(Ordering::Relaxed) {
+            if !self.is_regular_file.load(Ordering::Relaxed) {
+                return Err(format!(
+                    "Reload is not supported for non-regular file {}",
+                    self.path.display()
+                ));
+            }
+            // Re-check via stat (non-blocking even on FIFOs) in case the path was replaced by a FIFO.
+            if let Ok(meta) = std::fs::metadata(&self.path)
+                && !meta.is_file()
+            {
+                self.is_regular_file.store(false, Ordering::Relaxed);
+                return Err(format!(
+                    "Reload is not supported for non-regular file {}",
+                    self.path.display()
+                ));
+            }
+        }
+
         let mut file = File::open(&self.path)
             .map_err(|err| format!("Failed to read {}: {}", self.path.display(), err))?;
         let meta = file
@@ -121,10 +142,15 @@ impl LogSource for FileLogSource {
             .lock()
             .map_err(|_| "Follow cursor lock poisoned")?;
         let entries = parse_full_and_update_cursor(&bytes, file_id, &mut cursor);
+        self.has_loaded.store(true, Ordering::Relaxed);
         Ok(entries)
     }
 
     fn supports_follow(&self) -> bool {
+        self.is_regular_file.load(Ordering::Relaxed)
+    }
+
+    fn supports_reload(&self) -> bool {
         self.is_regular_file.load(Ordering::Relaxed)
     }
 
@@ -417,8 +443,15 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(loaded.len(), 2);
         assert!(!source.supports_follow());
+        assert!(!source.supports_reload());
         // Polling follow on a FIFO must return Ok(None), never Replace([])
         assert!(source.poll_follow().unwrap().is_none());
+        // Reloading a FIFO with no writer connected must fail immediately instead of blocking
+        let reload_err = source.load_entries().unwrap_err();
+        assert!(
+            reload_err.contains("not supported"),
+            "unexpected reload error: {reload_err}"
+        );
 
         let _ = std::fs::remove_file(fifo_path);
     }
