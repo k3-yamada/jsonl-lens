@@ -47,30 +47,45 @@ impl LogLevel {
 
     pub fn from_str_loose(raw: &str) -> Self {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("error")
-            || trimmed.eq_ignore_ascii_case("err")
-            || trimmed.eq_ignore_ascii_case("fatal")
-            || trimmed.eq_ignore_ascii_case("critical")
-            || trimmed.eq_ignore_ascii_case("crit")
-            || trimmed.eq_ignore_ascii_case("panic")
-            || trimmed.eq_ignore_ascii_case("emerg")
+        let base = strip_slog_offset(trimmed);
+        if base.eq_ignore_ascii_case("error")
+            || base.eq_ignore_ascii_case("err")
+            || base.eq_ignore_ascii_case("fatal")
+            || base.eq_ignore_ascii_case("critical")
+            || base.eq_ignore_ascii_case("crit")
+            || base.eq_ignore_ascii_case("panic")
+            || base.eq_ignore_ascii_case("emerg")
+            || base.eq_ignore_ascii_case("emergency")
+            || base.eq_ignore_ascii_case("alert")
         {
             Self::Error
-        } else if trimmed.eq_ignore_ascii_case("warn") || trimmed.eq_ignore_ascii_case("warning") {
+        } else if base.eq_ignore_ascii_case("warn") || base.eq_ignore_ascii_case("warning") {
             Self::Warn
-        } else if trimmed.eq_ignore_ascii_case("info")
-            || trimmed.eq_ignore_ascii_case("information")
-            || trimmed.eq_ignore_ascii_case("notice")
+        } else if base.eq_ignore_ascii_case("info")
+            || base.eq_ignore_ascii_case("information")
+            || base.eq_ignore_ascii_case("notice")
         {
             Self::Info
-        } else if trimmed.eq_ignore_ascii_case("debug") || trimmed.eq_ignore_ascii_case("dbg") {
+        } else if base.eq_ignore_ascii_case("debug") || base.eq_ignore_ascii_case("dbg") {
             Self::Debug
-        } else if trimmed.eq_ignore_ascii_case("trace") || trimmed.eq_ignore_ascii_case("verbose") {
+        } else if base.eq_ignore_ascii_case("trace") || base.eq_ignore_ascii_case("verbose") {
             Self::Trace
         } else {
             Self::Unknown
         }
     }
+}
+
+/// Strip Go `log/slog` custom level suffixes such as `DEBUG-4` or `INFO+2`.
+fn strip_slog_offset(s: &str) -> &str {
+    if let Some(pos) = s.rfind(['+', '-'])
+        && pos > 0
+        && !s[pos + 1..].is_empty()
+        && s[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return &s[..pos];
+    }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +266,7 @@ pub struct LevelCounts {
     pub warn: usize,
     pub info: usize,
     pub debug: usize,
+    pub trace: usize,
     pub other: usize,
     pub invalid_json: usize,
 }
@@ -259,18 +275,27 @@ impl LevelCounts {
     pub fn from_entries(entries: &[LogEntry]) -> Self {
         let mut counts = Self::default();
         for entry in entries {
-            match entry.level {
-                LogLevel::Error => counts.error += 1,
-                LogLevel::Warn => counts.warn += 1,
-                LogLevel::Info => counts.info += 1,
-                LogLevel::Debug | LogLevel::Trace => counts.debug += 1,
-                LogLevel::Unknown => counts.other += 1,
-            }
-            if !entry.is_valid_json {
-                counts.invalid_json += 1;
-            }
+            counts.add_entry(entry);
         }
         counts
+    }
+
+    pub fn add_entry(&mut self, entry: &LogEntry) {
+        match entry.level {
+            LogLevel::Error => self.error += 1,
+            LogLevel::Warn => self.warn += 1,
+            LogLevel::Info => self.info += 1,
+            LogLevel::Debug => self.debug += 1,
+            LogLevel::Trace => self.trace += 1,
+            LogLevel::Unknown => self.other += 1,
+        }
+        if !entry.is_valid_json {
+            self.invalid_json += 1;
+        }
+    }
+
+    pub fn total(self) -> usize {
+        self.error + self.warn + self.info + self.debug + self.trace + self.other
     }
 }
 
@@ -280,6 +305,7 @@ pub struct LogFilter {
     pub show_warn: bool,
     pub show_info: bool,
     pub show_debug: bool,
+    pub show_trace: bool,
     pub show_other: bool,
     pub only_invalid_json: bool,
     pub query: String,
@@ -292,6 +318,7 @@ impl Default for LogFilter {
             show_warn: true,
             show_info: true,
             show_debug: true,
+            show_trace: true,
             show_other: true,
             only_invalid_json: false,
             query: String::new(),
@@ -313,13 +340,95 @@ impl LogFilter {
             LogLevel::Error => self.show_error,
             LogLevel::Warn => self.show_warn,
             LogLevel::Info => self.show_info,
-            LogLevel::Debug | LogLevel::Trace => self.show_debug,
+            LogLevel::Debug => self.show_debug,
+            LogLevel::Trace => self.show_trace,
             LogLevel::Unknown => self.show_other,
         };
         level_ok && parsed_query.matches(entry)
     }
 
+    /// Show only the given level, or restore all levels if it is already soloed.
+    pub fn solo_level(&mut self, level: LogLevel) {
+        let target_state = (
+            level == LogLevel::Error,
+            level == LogLevel::Warn,
+            level == LogLevel::Info,
+            level == LogLevel::Debug,
+            level == LogLevel::Trace,
+            level == LogLevel::Unknown,
+        );
+        let current_state = (
+            self.show_error,
+            self.show_warn,
+            self.show_info,
+            self.show_debug,
+            self.show_trace,
+            self.show_other,
+        );
+        if current_state == target_state {
+            self.show_error = true;
+            self.show_warn = true;
+            self.show_info = true;
+            self.show_debug = true;
+            self.show_trace = true;
+            self.show_other = true;
+        } else {
+            self.show_error = target_state.0;
+            self.show_warn = target_state.1;
+            self.show_info = target_state.2;
+            self.show_debug = target_state.3;
+            self.show_trace = target_state.4;
+            self.show_other = target_state.5;
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LevelCounts, LogFilter, LogLevel};
+    use crate::domain::parser::parse_jsonl_str;
+
+    #[test]
+    fn classifies_gcp_alert_emergency_and_slog_offset_levels() {
+        assert_eq!(LogLevel::from_str_loose("ALERT"), LogLevel::Error);
+        assert_eq!(LogLevel::from_str_loose("EMERGENCY"), LogLevel::Error);
+        assert_eq!(LogLevel::from_str_loose("DEBUG-4"), LogLevel::Debug);
+        assert_eq!(LogLevel::from_str_loose("INFO+2"), LogLevel::Info);
+        assert_eq!(LogLevel::from_str_loose("WARN+1"), LogLevel::Warn);
+        assert_eq!(LogLevel::from_str_loose("ERROR+4"), LogLevel::Error);
+        assert_eq!(LogLevel::from_str_loose("TRACE-1"), LogLevel::Trace);
+    }
+
+    #[test]
+    fn level_counts_sum_matches_total_and_solo_toggles_cleanly() {
+        let entries = parse_jsonl_str(
+            r#"{"level":"ALERT","msg":"a"}
+{"level":"WARN","msg":"b"}
+{"level":"INFO+2","msg":"c"}
+{"level":"DEBUG-4","msg":"d"}
+{"level":"TRACE","msg":"e"}
+{"level":"CUSTOM","msg":"f"}"#,
+        );
+        let counts = LevelCounts::from_entries(&entries);
+        assert_eq!(counts.error, 1);
+        assert_eq!(counts.warn, 1);
+        assert_eq!(counts.info, 1);
+        assert_eq!(counts.debug, 1);
+        assert_eq!(counts.trace, 1);
+        assert_eq!(counts.other, 1);
+        assert_eq!(counts.total(), entries.len());
+
+        let mut filter = LogFilter::default();
+        filter.solo_level(LogLevel::Trace);
+        assert!(filter.show_trace);
+        assert!(!filter.show_debug);
+        assert!(!filter.show_error);
+        // Calling solo on the already-soloed level restores all levels.
+        filter.solo_level(LogLevel::Trace);
+        assert!(filter.is_default());
     }
 }

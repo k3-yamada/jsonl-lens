@@ -34,7 +34,8 @@ pub fn level_colors(level: LogLevel) -> (u32, u32) {
         LogLevel::Error => (theme::RED, theme::RED_BG),
         LogLevel::Warn => (theme::YELLOW, theme::YELLOW_BG),
         LogLevel::Info => (theme::BLUE, theme::BLUE_BG),
-        LogLevel::Debug | LogLevel::Trace => (theme::TEAL, theme::TEAL_BG),
+        LogLevel::Debug => (theme::TEAL, theme::TEAL_BG),
+        LogLevel::Trace => (theme::TEXT_SUBTEXT, theme::BG_SURFACE0),
         LogLevel::Unknown => (theme::MAUVE, theme::MAUVE_BG),
     }
 }
