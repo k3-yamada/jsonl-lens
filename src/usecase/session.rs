@@ -37,6 +37,7 @@ pub struct SearchSnapshot {
     pub filter: LogFilter,
     pub parsed_query: ParsedQuery,
     pub generation: u64,
+    pub snapshot_base_index: usize,
     pub snapshot_len: usize,
 }
 
@@ -286,7 +287,9 @@ impl LogSession {
     /// Replace all loaded entries (e.g. on initial file load, reload, or rotation).
     /// File loads are never truncated by `max_entries`; if the loaded file exceeds
     /// `max_entries`, the effective follow cap expands to preserve loaded lines.
-    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) {
+    /// Returns the displaced `ChunkedEntries` so UI callers can drop large buffers
+    /// on a background thread without stalling rendering.
+    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) -> ChunkedEntries {
         let prev_line_number = self
             .selected_entry_id
             .and_then(|id| id.checked_sub(self.base_index))
@@ -296,7 +299,7 @@ impl LogSession {
         self.base_index = 0;
         self.dropped_count = 0;
         self.effective_max_entries = self.max_entries.max(entries.len());
-        self.entries = ChunkedEntries::from_vec(entries);
+        let old_entries = std::mem::replace(&mut self.entries, ChunkedEntries::from_vec(entries));
         self.generation = self.generation.wrapping_add(1);
 
         self.selected_entry_id = prev_line_number.and_then(|line_no| {
@@ -324,6 +327,7 @@ impl LogSession {
             Some(lo.min(self.entries.len() - 1))
         });
         self.rebuild_filtered();
+        old_entries
     }
 
     /// Returns true if the current selection is at the last filtered row (or no rows exist yet).
@@ -419,7 +423,6 @@ impl LogSession {
             let dropped = self.entries.pop_front_n(drop_count, &mut self.counts);
             self.base_index += dropped;
             self.dropped_count += dropped;
-            self.generation = self.generation.wrapping_add(1);
 
             // Pop only evicted IDs from the front of `filtered_indices` — O(evicted), no O(N) shift.
             let mut cut = 0usize;
@@ -555,39 +558,64 @@ impl LogSession {
         self.select_pos(last)
     }
 
-    /// Snapshot the current entries, filter state, generation, and length for background filtering.
+    /// Snapshot the current entries, filter state, generation, base_index, and length for background filtering.
     pub fn snapshot_for_search(&self) -> SearchSnapshot {
         SearchSnapshot {
             entries: self.entries.snapshot(),
             filter: self.filter.clone(),
             parsed_query: self.parsed_query.clone(),
             generation: self.generation,
+            snapshot_base_index: self.base_index,
             snapshot_len: self.entries.len(),
         }
     }
 
     /// Apply indices computed by a background search.
-    /// - Returns `false` if `generation` changed (due to `replace_entries` or front eviction),
-    ///   signaling that the caller must discard these stale indices and re-run the search.
-    /// - Otherwise, catches up any entries appended after `snapshot_len` and applies the result.
+    /// - Returns `false` if `generation` changed (due to `replace_entries` or
+    ///   `replace_last_and_append`), signaling that the caller must re-run the search.
+    /// - Front evictions do NOT invalidate the search: indices from the snapshot are
+    ///   shifted using `snapshot_base_index` vs `self.base_index`, evicted IDs are
+    ///   dropped, and newly appended entries after `snapshot_end_id` are caught up.
+    /// - If `auto_follow` is true and the cursor was at the end before applying,
+    ///   advances selection to the new last visible row so follow continues (#33).
     pub fn apply_background_search_result(
         &mut self,
         snapshot_generation: u64,
+        snapshot_base_index: usize,
         snapshot_len: usize,
-        mut indices: Vec<usize>,
+        indices: Vec<usize>,
+        auto_follow: bool,
     ) -> bool {
         if snapshot_generation != self.generation {
             return false;
         }
-        for (idx, entry) in self.entries.iter_from(snapshot_len) {
+        let was_at_end = self.is_at_end();
+        let snapshot_end_id = snapshot_base_index.saturating_add(snapshot_len);
+
+        // Retain surviving matches from the snapshot using monotonic entry IDs.
+        let mut merged_ids: VecDeque<usize> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                let id = snapshot_base_index.checked_add(idx)?;
+                (id >= self.base_index).then_some(id)
+            })
+            .collect();
+
+        // Catch up any entries appended after `snapshot_end_id` (clamped if evicted past it).
+        let catchup_start_idx = snapshot_end_id.saturating_sub(self.base_index);
+        for (idx, entry) in self.entries.iter_from(catchup_start_idx) {
             if self
                 .filter
                 .matches_with_parsed_query(entry, &self.parsed_query)
             {
-                indices.push(idx);
+                merged_ids.push_back(self.base_index + idx);
             }
         }
-        self.apply_filtered_indices(indices);
+
+        self.apply_filtered_ids(merged_ids);
+        if auto_follow && was_at_end && !self.filtered_indices.is_empty() {
+            self.select_last();
+        }
         true
     }
 
@@ -737,7 +765,12 @@ impl LogSession {
     /// while preserving selection on the same entry or nearest surviving neighbor.
     pub fn apply_filtered_indices(&mut self, filtered_indices: Vec<usize>) {
         let base = self.base_index;
-        self.filtered_indices = filtered_indices.into_iter().map(|idx| base + idx).collect();
+        let ids: VecDeque<usize> = filtered_indices.into_iter().map(|idx| base + idx).collect();
+        self.apply_filtered_ids(ids);
+    }
+
+    fn apply_filtered_ids(&mut self, filtered_ids: VecDeque<usize>) {
+        self.filtered_indices = filtered_ids;
 
         if self.filtered_indices.is_empty() {
             // Keep `selected_entry_id` intact so clearing or editing a transient
@@ -1028,7 +1061,7 @@ malformed raw stderr line"#
     }
 
     #[test]
-    fn background_search_catches_up_appends_and_rejects_stale_generations() {
+    fn background_search_catches_up_appends_and_evictions_without_restarting() {
         let mut session = LogSession::new().with_max_entries(10);
         let mut initial = String::new();
         for i in 1..=10 {
@@ -1039,11 +1072,7 @@ malformed raw stderr line"#
         session.append_entries(parse_jsonl_str(&initial), false);
         assert_eq!(session.total_len(), 10);
 
-        // Case 1: Append while search is in-flight (no eviction) -> caught up
-        session.set_query_state("level:error");
-        let snap1 = session.snapshot_for_search();
-        let (extra, _) = parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"line 11"}"#, 11);
-        // Expand cap to test pure append catch-up without eviction
+        // Case 1: Append while search is in-flight (no eviction) -> caught up on 1st pass
         let mut session_no_evict = LogSession::new().with_max_entries(100);
         session_no_evict.append_entries(parse_jsonl_str(&initial), false);
         session_no_evict.set_query_state("level:error");
@@ -1051,41 +1080,64 @@ malformed raw stderr line"#
         let indices = filter_snapshot(&snap.entries, &snap.filter, &snap.parsed_query);
         assert_eq!(indices.len(), 2);
 
+        let (extra, _) = parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"line 11"}"#, 11);
         session_no_evict.append_entries_with_search_state(extra, false, true);
         let applied = session_no_evict.apply_background_search_result(
             snap.generation,
+            snap.snapshot_base_index,
             snap.snapshot_len,
             indices,
+            false,
         );
         assert!(applied);
         assert_eq!(session_no_evict.filtered_len(), 3);
 
-        // Case 2: Front eviction while search is in-flight -> generation mismatch -> rejected
-        let stale_indices = filter_snapshot(&snap1.entries, &snap1.filter, &snap1.parsed_query);
+        // Case 2: Heavy front eviction while search is in-flight -> completes on 1st pass via base_index (#34.1)
+        session.set_query_state("level:error");
+        let snap1 = session.snapshot_for_search();
+        let indices1 = filter_snapshot(&snap1.entries, &snap1.filter, &snap1.parsed_query);
         let (evicting, _) = parse_jsonl_bytes_from_line(
-            b"{\"level\":\"INFO\",\"msg\":\"11\"}\n{\"level\":\"INFO\",\"msg\":\"12\"}\n",
+            b"{\"level\":\"INFO\",\"msg\":\"11\"}\n{\"level\":\"ERROR\",\"msg\":\"12\"}\n{\"level\":\"INFO\",\"msg\":\"13\"}\n{\"level\":\"INFO\",\"msg\":\"14\"}\n{\"level\":\"INFO\",\"msg\":\"15\"}\n",
             11,
         );
         session.append_entries_with_search_state(evicting, false, true);
-        assert!(!session.apply_background_search_result(
-            snap1.generation,
-            snap1.snapshot_len,
-            stale_indices
-        ));
-
-        // Re-running search after rejection yields ONLY ERROR entries
-        let fresh = session.snapshot_for_search();
-        let fresh_indices = filter_snapshot(&fresh.entries, &fresh.filter, &fresh.parsed_query);
+        // Must succeed on the very first apply without restarting!
         assert!(session.apply_background_search_result(
-            fresh.generation,
-            fresh.snapshot_len,
-            fresh_indices
+            snap1.generation,
+            snap1.snapshot_base_index,
+            snap1.snapshot_len,
+            indices1,
+            false,
         ));
+        // Surviving ERROR lines are #10 and #12 (line #5 was evicted).
+        assert_eq!(session.filtered_len(), 2);
+        assert_eq!(
+            session.entry_at_filtered_pos(0).map(|e| e.line_number),
+            Some(10)
+        );
+        assert_eq!(
+            session.entry_at_filtered_pos(1).map(|e| e.line_number),
+            Some(12)
+        );
         for pos in 0..session.filtered_len() {
             assert_eq!(
                 session.entry_at_filtered_pos(pos).unwrap().level,
                 LogLevel::Error
             );
         }
+
+        // Case 3: Full replace_entries bumps generation so stale search IS rejected,
+        // and returns the old ChunkedEntries for off-thread drop (#34.2).
+        let snap2 = session.snapshot_for_search();
+        let stale = filter_snapshot(&snap2.entries, &snap2.filter, &snap2.parsed_query);
+        let displaced = session.replace_entries(parse_jsonl_str(r#"{"level":"INFO","msg":"new"}"#));
+        assert_eq!(displaced.len(), 10);
+        assert!(!session.apply_background_search_result(
+            snap2.generation,
+            snap2.snapshot_base_index,
+            snap2.snapshot_len,
+            stale,
+            false,
+        ));
     }
 }

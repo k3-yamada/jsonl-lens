@@ -2,6 +2,7 @@ use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::LogEntry;
 use crate::domain::parser::parse_jsonl_bytes_from_line;
@@ -69,13 +70,18 @@ fn parse_full_and_update_cursor(
 
 pub struct FileLogSource {
     path: PathBuf,
+    is_regular_file: AtomicBool,
     cursor: Mutex<FollowCursor>,
 }
 
 impl FileLogSource {
     pub fn new(path: PathBuf) -> Self {
+        let is_regular = std::fs::metadata(&path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(true);
         Self {
             path,
+            is_regular_file: AtomicBool::new(is_regular),
             cursor: Mutex::new(FollowCursor {
                 offset: 0,
                 next_line: 1,
@@ -102,6 +108,8 @@ impl LogSource for FileLogSource {
         let meta = file
             .metadata()
             .map_err(|err| format!("Failed to stat {}: {}", self.path.display(), err))?;
+        self.is_regular_file
+            .store(meta.is_file(), Ordering::Relaxed);
         let file_id = file_identity(&meta);
 
         let mut bytes = Vec::new();
@@ -117,16 +125,25 @@ impl LogSource for FileLogSource {
     }
 
     fn supports_follow(&self) -> bool {
-        true
+        self.is_regular_file.load(Ordering::Relaxed)
     }
 
     fn poll_follow(&self) -> Result<Option<LogUpdate>, String> {
+        // Never follow non-regular files (e.g. named pipes / FIFOs where len == 0).
+        if !self.is_regular_file.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+
         // Open first and inspect `File::metadata` on the open handle to avoid TOCTOU races.
         let mut file = File::open(&self.path)
             .map_err(|err| format!("Failed to open {}: {}", self.path.display(), err))?;
         let meta = file
             .metadata()
             .map_err(|err| format!("Failed to stat {}: {}", self.path.display(), err))?;
+        if !meta.is_file() {
+            self.is_regular_file.store(false, Ordering::Relaxed);
+            return Ok(None);
+        }
         let file_len = meta.len();
         let current_id = file_identity(&meta);
 
@@ -372,5 +389,37 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_disables_follow_and_does_not_erase_loaded_lines() {
+        let fifo_path =
+            std::env::temp_dir().join(format!("jsonl_lens_fifo_test_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&fifo_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should succeed on Unix");
+        assert!(status.success());
+
+        let source = FileLogSource::new(fifo_path.clone());
+        assert!(!source.supports_follow());
+
+        let writer_path = fifo_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = OpenOptions::new().write(true).open(&writer_path).unwrap();
+            writeln!(f, r#"{{"level":"INFO","msg":"fifo 1"}}"#).unwrap();
+            writeln!(f, r#"{{"level":"ERROR","msg":"fifo 2"}}"#).unwrap();
+        });
+
+        let loaded = source.load_entries().unwrap();
+        writer.join().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(!source.supports_follow());
+        // Polling follow on a FIFO must return Ok(None), never Replace([])
+        assert!(source.poll_follow().unwrap().is_none());
+
+        let _ = std::fs::remove_file(fifo_path);
     }
 }
