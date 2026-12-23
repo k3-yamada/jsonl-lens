@@ -218,7 +218,7 @@ impl LogInspectorView {
         }));
     }
 
-    fn apply_log_update(&mut self, update: LogUpdate, _cx: &mut Context<Self>) {
+    fn apply_log_update(&mut self, update: LogUpdate, cx: &mut Context<Self>) {
         let label = self.source.label();
         match update {
             LogUpdate::Replace(entries) => {
@@ -226,7 +226,13 @@ impl LogInspectorView {
                 self._search_task = None;
                 self.searching = false;
                 self.load_error = None;
-                self.session.replace_entries(entries);
+                let old_entries = self.session.replace_entries(entries);
+                if !old_entries.is_empty() {
+                    cx.background_spawn(async move {
+                        drop(old_entries);
+                    })
+                    .detach();
+                }
                 let total = self.session.total_len();
                 if self.follow_mode {
                     self.session.select_last();
@@ -298,7 +304,13 @@ impl LogInspectorView {
                         view._search_task = None;
                         view.searching = false;
                         view.load_error = None;
-                        view.session.replace_entries(entries);
+                        let old_entries = view.session.replace_entries(entries);
+                        if !old_entries.is_empty() {
+                            cx.background_spawn(async move {
+                                drop(old_entries);
+                            })
+                            .detach();
+                        }
                         let total = view.session.total_len();
                         if view.follow_mode {
                             view.session.select_last();
@@ -377,6 +389,7 @@ impl LogInspectorView {
 
         let snapshot = self.session.snapshot_for_search();
         let generation = snapshot.generation;
+        let snapshot_base_index = snapshot.snapshot_base_index;
         let snapshot_len = snapshot.snapshot_len;
         self.searching = true;
         cx.notify();
@@ -390,11 +403,15 @@ impl LogInspectorView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if !view
-                    .session
-                    .apply_background_search_result(generation, snapshot_len, indices)
-                {
-                    // Dataset was replaced or front-evicted while searching; re-run against fresh state.
+                let auto_follow = view.follow_mode;
+                if !view.session.apply_background_search_result(
+                    generation,
+                    snapshot_base_index,
+                    snapshot_len,
+                    indices,
+                    auto_follow,
+                ) {
+                    // Dataset was replaced or tail-replaced while searching; re-run against fresh state.
                     view.schedule_filter_refresh(cx);
                     return;
                 }
@@ -2260,5 +2277,85 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui::test]
+    async fn background_search_preserves_follow_at_end_and_keeps_older_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::usecase::port::LogUpdate;
+
+        fn make_error_lines(start: usize, count: usize) -> String {
+            let mut out = String::new();
+            for i in start..(start + count) {
+                out.push_str(&format!(
+                    r#"{{"level":"ERROR","service":"api","msg":"err {i}"}}"#
+                ));
+                out.push('\n');
+            }
+            out
+        }
+
+        // Case 1: Follow ON + selected last row -> search + concurrent append + subsequent appends keep following (#33)
+        let source1: Arc<dyn LogSource> =
+            Arc::new(StdinLogSource::from_string(make_error_lines(1, 3_000)));
+        let view1 = cx.new(|cx| LogInspectorView::new(source1, cx));
+        cx.run_until_parked();
+
+        view1.update(cx, |v, cx| {
+            v.follow_mode = true;
+            v.select_pos(2_999, cx);
+        });
+        assert_eq!(
+            view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_000)
+        );
+
+        view1.update(cx, |v, cx| v.set_query("level:error", cx));
+        assert!(view1.read_with(cx, |v, _| v.searching));
+
+        // Append 5 lines while search is running
+        let (during, _) = parse_jsonl_bytes_from_line(make_error_lines(3_001, 5).as_bytes(), 3_001);
+        view1.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Append(during), cx)
+        });
+        cx.run_until_parked();
+        assert!(!view1.read_with(cx, |v, _| v.searching));
+        assert_eq!(
+            view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_005)
+        );
+
+        // Append 3 more batches of 5 lines after search completes -> must keep following to 3,020!
+        for batch_ix in 0..3 {
+            let start = 3_006 + batch_ix * 5;
+            let (batch, _) =
+                parse_jsonl_bytes_from_line(make_error_lines(start, 5).as_bytes(), start);
+            view1.update(cx, |v, cx| v.apply_log_update(LogUpdate::Append(batch), cx));
+        }
+        assert_eq!(view1.read_with(cx, |v, _| v.filtered_len()), 3_020);
+        assert_eq!(
+            view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_020)
+        );
+
+        // Case 2: Follow ON + viewing a middle row -> search + concurrent append does NOT steal selection (#33)
+        view1.update(cx, |v, cx| v.select_pos(100, cx));
+        assert_eq!(
+            view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(101)
+        );
+
+        view1.update(cx, |v, cx| v.set_query("service:api", cx));
+        assert!(view1.read_with(cx, |v, _| v.searching));
+        let (more, _) = parse_jsonl_bytes_from_line(make_error_lines(3_021, 5).as_bytes(), 3_021);
+        view1.update(cx, |v, cx| v.apply_log_update(LogUpdate::Append(more), cx));
+        cx.run_until_parked();
+        assert_eq!(view1.read_with(cx, |v, _| v.filtered_len()), 3_025);
+        assert_eq!(
+            view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(101)
+        );
     }
 }

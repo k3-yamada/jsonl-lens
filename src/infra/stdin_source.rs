@@ -96,12 +96,12 @@ impl StreamingStdinSource {
                         // 1. Batch reached STREAM_BATCH_SIZE (keeps bulk streams batched),
                         // 2. STREAM_FLUSH_INTERVAL elapsed,
                         // 3. First line arrived (immediate visual feedback), or
-                        // 4. `buf_reader.buffer()` is empty, meaning the next `read_until`
-                        //    may block waiting for future input (prevents stalling tail lines).
+                        // 4. `buf_reader.buffer()` has no complete line (`\n`) left, meaning
+                        //    the next `read_until(b'\n')` may block waiting for future input.
                         if batch.len() >= STREAM_BATCH_SIZE
                             || last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
                             || next_line <= 2
-                            || buf_reader.buffer().is_empty()
+                            || !buf_reader.buffer().contains(&b'\n')
                         {
                             if !batch.is_empty()
                                 && tx
@@ -276,5 +276,49 @@ mod tests {
             batch_count <= 10,
             "expected batched sends, got {batch_count} batches for 500 lines"
         );
+    }
+
+    #[test]
+    fn streaming_stdin_flushes_completed_lines_when_chunk_ends_mid_line() {
+        let (writer_tx, reader) = ChannelReader::new();
+        let source = StreamingStdinSource::from_reader(reader);
+        let rx = source.start_stream().expect("receiver should be available");
+
+        // Send 10 complete lines plus an incomplete 11th line without closing the stream (#32).
+        let mut chunk = String::new();
+        for i in 1..=10 {
+            chunk.push_str(&format!(r#"{{"level":"INFO","msg":"complete {i}"}}"#));
+            chunk.push('\n');
+        }
+        chunk.push_str(r#"{"level":"ERROR","msg":"part"#);
+        writer_tx.send(chunk.into_bytes()).unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 10 {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(LogUpdate::Append(entries)) => received.extend(entries),
+                Ok(other) => panic!("unexpected update: {other:?}"),
+                Err(err) => panic!(
+                    "timed out waiting for completed lines before partial tail (got {} of 10): {err}",
+                    received.len()
+                ),
+            }
+        }
+        assert_eq!(received.len(), 10);
+        assert_eq!(received[9].line_number, 10);
+        assert_eq!(received[9].message.as_ref(), "complete 10");
+
+        // Now send the remainder of line 11 and close the stream.
+        writer_tx.send(b"ial\"}\n".to_vec()).unwrap();
+        drop(writer_tx);
+
+        while let Ok(update) = rx.recv_timeout(Duration::from_millis(500)) {
+            if let LogUpdate::Append(entries) = update {
+                received.extend(entries);
+            }
+        }
+        assert_eq!(received.len(), 11);
+        assert_eq!(received[10].line_number, 11);
+        assert_eq!(received[10].message.as_ref(), "partial");
     }
 }
