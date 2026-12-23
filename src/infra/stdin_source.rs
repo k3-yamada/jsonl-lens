@@ -11,26 +11,12 @@ const STREAM_BATCH_SIZE: usize = 200;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const STREAM_READER_CAPACITY: usize = 64 * 1024;
 
-/// Snapshot of piped stdin bytes (or captured read error) used primarily for
-/// deterministic unit tests and one-shot buffers.
+/// In-memory one-shot stdin source used for deterministic unit tests.
 pub struct StdinLogSource {
     result: Result<Vec<u8>, String>,
 }
 
 impl StdinLogSource {
-    pub fn read_from_stdin() -> Self {
-        let mut buf = Vec::new();
-        let result = std::io::stdin()
-            .read_to_end(&mut buf)
-            .map(|_| buf)
-            .map_err(|err| format!("Failed to read stdin: {err}"));
-        Self { result }
-    }
-
-    pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self { result: Ok(bytes) }
-    }
-
     pub fn from_string(raw_content: String) -> Self {
         Self {
             result: Ok(raw_content.into_bytes()),

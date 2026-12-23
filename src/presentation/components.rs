@@ -1,5 +1,6 @@
 use gpui::{
-    App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px, rgb,
+    AnyElement, App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::domain::LogLevel;
@@ -69,6 +70,56 @@ impl RenderOnce for LevelBadge {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .child(self.level.label())
     }
+}
+
+#[derive(IntoElement)]
+pub struct StatusTag {
+    label: SharedString,
+    fg: u32,
+    bg: u32,
+}
+
+impl StatusTag {
+    pub fn new(label: impl Into<SharedString>, fg: u32, bg: u32) -> Self {
+        Self {
+            label: label.into(),
+            fg,
+            bg,
+        }
+    }
+}
+
+impl RenderOnce for StatusTag {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .bg(rgb(self.bg))
+            .text_xs()
+            .text_color(rgb(self.fg))
+            .child(self.label)
+    }
+}
+
+pub fn action_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(theme::BG_SURFACE0))
+        .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
 }
 
 #[derive(IntoElement)]

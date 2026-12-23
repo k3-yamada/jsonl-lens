@@ -35,8 +35,10 @@ struct FollowCursor {
     file_id: Option<(u64, u64)>,
 }
 
-fn parse_full_and_update_cursor(
+fn parse_chunk_and_update_cursor(
     bytes: &[u8],
+    base_offset: u64,
+    start_line: usize,
     file_id: Option<(u64, u64)>,
     cursor: &mut FollowCursor,
 ) -> Vec<LogEntry> {
@@ -47,9 +49,9 @@ fn parse_full_and_update_cursor(
         .unwrap_or(0);
 
     let (mut entries, next_line) = if complete_end > 0 {
-        parse_jsonl_bytes_from_line(&bytes[..complete_end], 1)
+        parse_jsonl_bytes_from_line(&bytes[..complete_end], start_line)
     } else {
-        (Vec::new(), 1)
+        (Vec::new(), start_line)
     };
     let complete_count = entries.len();
 
@@ -59,10 +61,10 @@ fn parse_full_and_update_cursor(
         entries.extend(tail_entries);
     }
 
-    cursor.offset = complete_end as u64;
+    cursor.offset = base_offset + complete_end as u64;
     cursor.next_line = next_line;
     cursor.has_provisional_tail = entries.len() > complete_count;
-    cursor.last_seen_len = bytes.len() as u64;
+    cursor.last_seen_len = base_offset + bytes.len() as u64;
     cursor.file_id = file_id;
 
     entries
@@ -141,7 +143,7 @@ impl LogSource for FileLogSource {
             .cursor
             .lock()
             .map_err(|_| "Follow cursor lock poisoned")?;
-        let entries = parse_full_and_update_cursor(&bytes, file_id, &mut cursor);
+        let entries = parse_chunk_and_update_cursor(&bytes, 0, 1, file_id, &mut cursor);
         self.has_loaded.store(true, Ordering::Relaxed);
         Ok(entries)
     }
@@ -199,7 +201,7 @@ impl LogSource for FileLogSource {
                 .cursor
                 .lock()
                 .map_err(|_| "Follow cursor lock poisoned")?;
-            let entries = parse_full_and_update_cursor(&bytes, current_id, &mut cursor);
+            let entries = parse_chunk_and_update_cursor(&bytes, 0, 1, current_id, &mut cursor);
             return Ok(Some(LogUpdate::Replace(entries)));
         }
 
@@ -214,33 +216,17 @@ impl LogSource for FileLogSource {
         file.read_to_end(&mut chunk)
             .map_err(|err| format!("Failed to read {}: {}", self.path.display(), err))?;
 
-        let complete_end = chunk
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-
-        let (mut entries, next_line) = if complete_end > 0 {
-            parse_jsonl_bytes_from_line(&chunk[..complete_end], prev_next_line)
-        } else {
-            (Vec::new(), prev_next_line)
-        };
-        let complete_count = entries.len();
-
-        let tail = &chunk[complete_end..];
-        if !tail.is_empty() {
-            let (tail_entries, _) = parse_jsonl_bytes_from_line(tail, next_line);
-            entries.extend(tail_entries);
-        }
-        let new_has_provisional = entries.len() > complete_count;
-
-        if let Ok(mut cursor) = self.cursor.lock() {
-            cursor.offset = prev_offset + complete_end as u64;
-            cursor.next_line = next_line;
-            cursor.has_provisional_tail = new_has_provisional;
-            cursor.last_seen_len = prev_offset + chunk.len() as u64;
-            cursor.file_id = current_id;
-        }
+        let mut cursor = self
+            .cursor
+            .lock()
+            .map_err(|_| "Follow cursor lock poisoned")?;
+        let entries = parse_chunk_and_update_cursor(
+            &chunk,
+            prev_offset,
+            prev_next_line,
+            current_id,
+            &mut cursor,
+        );
 
         if entries.is_empty() {
             Ok(None)
@@ -258,22 +244,24 @@ mod tests {
     use std::io::Write;
 
     use super::FileLogSource;
+    use crate::test_util::TempFileGuard;
     use crate::usecase::port::{LogSource, LogUpdate};
     use crate::usecase::session::LogSession;
 
     #[test]
     fn poll_follow_detects_appends_and_truncation() {
-        let path = std::env::temp_dir().join("jsonl_lens_follow_test.jsonl");
-        std::fs::write(&path, "{\"level\":\"INFO\",\"msg\":\"line 1\"}\n").unwrap();
+        let guard = TempFileGuard::unique("jsonl_lens_follow_test");
+        let path = guard.path();
+        std::fs::write(path, "{\"level\":\"INFO\",\"msg\":\"line 1\"}\n").unwrap();
 
-        let source = FileLogSource::new(path.clone());
+        let source = FileLogSource::new(guard.to_path_buf());
         let initial = source.load_entries().unwrap();
         assert_eq!(initial.len(), 1);
         assert!(source.poll_follow().unwrap().is_none());
 
         // Append a new line
         {
-            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = OpenOptions::new().append(true).open(path).unwrap();
             writeln!(f, r#"{{"level":"ERROR","msg":"line 2"}}"#).unwrap();
         }
         match source.poll_follow().unwrap() {
@@ -286,7 +274,7 @@ mod tests {
         }
 
         // Truncate / rotate file to shorter content
-        std::fs::write(&path, "{\"level\":\"WARN\",\"msg\":\"rot\"}\n").unwrap();
+        std::fs::write(path, "{\"level\":\"WARN\",\"msg\":\"rot\"}\n").unwrap();
         match source.poll_follow().unwrap() {
             Some(LogUpdate::Replace(entries)) => {
                 assert_eq!(entries.len(), 1);
@@ -295,23 +283,22 @@ mod tests {
             }
             other => panic!("expected Replace after truncation, got {other:?}"),
         }
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn poll_follow_replaces_partial_trailing_line_and_preserves_line_numbers() {
         // Case 1: Mid-write partial JSON line completed on next follow poll (#26.1)
-        let path1 = std::env::temp_dir().join("jsonl_lens_partial_line_test.jsonl");
-        std::fs::write(&path1, "{\"msg\":\"one\"}\n{\"msg\":\"tw").unwrap();
+        let guard1 = TempFileGuard::unique("jsonl_lens_partial_line_test");
+        let path1 = guard1.path();
+        std::fs::write(path1, "{\"msg\":\"one\"}\n{\"msg\":\"tw").unwrap();
 
-        let source1 = FileLogSource::new(path1.clone());
+        let source1 = FileLogSource::new(guard1.to_path_buf());
         let mut session1 = LogSession::from_entries(source1.load_entries().unwrap());
         assert_eq!(session1.total_len(), 2);
         assert!(!session1.entry_at_filtered_pos(1).unwrap().is_valid_json);
 
         {
-            let mut f = OpenOptions::new().append(true).open(&path1).unwrap();
+            let mut f = OpenOptions::new().append(true).open(path1).unwrap();
             write!(f, "o\"}}\n{{\"msg\":\"three\"}}\n").unwrap();
         }
         match source1.poll_follow().unwrap() {
@@ -329,13 +316,13 @@ mod tests {
         assert!(row3.is_valid_json);
         assert_eq!(row3.line_number, 3);
         assert_eq!(row3.message.as_ref(), "three");
-        let _ = std::fs::remove_file(path1);
 
         // Case 2: Complete JSON file without trailing newline, then newline + line 3 appended (#26.2)
-        let path2 = std::env::temp_dir().join("jsonl_lens_no_trailing_nl_test.jsonl");
-        std::fs::write(&path2, "{\"msg\":\"one\"}\n{\"msg\":\"two\"}").unwrap();
+        let guard2 = TempFileGuard::unique("jsonl_lens_no_trailing_nl_test");
+        let path2 = guard2.path();
+        std::fs::write(path2, "{\"msg\":\"one\"}\n{\"msg\":\"two\"}").unwrap();
 
-        let source2 = FileLogSource::new(path2.clone());
+        let source2 = FileLogSource::new(guard2.to_path_buf());
         let mut session2 = LogSession::from_entries(source2.load_entries().unwrap());
         assert_eq!(session2.total_len(), 2);
         assert_eq!(
@@ -344,7 +331,7 @@ mod tests {
         );
 
         {
-            let mut f = OpenOptions::new().append(true).open(&path2).unwrap();
+            let mut f = OpenOptions::new().append(true).open(path2).unwrap();
             write!(f, "\n{{\"msg\":\"three\"}}\n").unwrap();
         }
         match source2.poll_follow().unwrap() {
@@ -359,29 +346,30 @@ mod tests {
             session2.entry_at_filtered_pos(2).unwrap().message.as_ref(),
             "three"
         );
-        let _ = std::fs::remove_file(path2);
     }
 
     #[cfg(unix)]
     #[test]
     fn poll_follow_detects_rename_rotation_to_larger_and_same_size_files() {
-        let path = std::env::temp_dir().join("jsonl_lens_rotation_test.jsonl");
-        let tmp = std::env::temp_dir().join("jsonl_lens_rotation_test.jsonl.new");
+        let guard = TempFileGuard::unique("jsonl_lens_rotation_test");
+        let tmp_guard = TempFileGuard::unique("jsonl_lens_rotation_test_new");
+        let path = guard.path();
+        let tmp = tmp_guard.path();
 
         // Initial 1-line file
         let initial_content = "{\"msg\":\"old-1\"}\n";
-        std::fs::write(&path, initial_content).unwrap();
-        let source = FileLogSource::new(path.clone());
+        std::fs::write(path, initial_content).unwrap();
+        let source = FileLogSource::new(guard.to_path_buf());
         let initial = source.load_entries().unwrap();
         assert_eq!(initial.len(), 1);
 
         // Rotate via rename to a LARGER 2-line file (#28)
         std::fs::write(
-            &tmp,
+            tmp,
             "{\"msg\":\"new-first-line\"}\n{\"msg\":\"new-second-line\"}\n",
         )
         .unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
+        std::fs::rename(tmp, path).unwrap();
         match source.poll_follow().unwrap() {
             Some(LogUpdate::Replace(entries)) => {
                 assert_eq!(entries.len(), 2);
@@ -400,8 +388,8 @@ mod tests {
             same_size.len(),
             "{\"msg\":\"new-first-line\"}\n{\"msg\":\"new-second-line\"}\n".len()
         );
-        std::fs::write(&tmp, same_size).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
+        std::fs::write(tmp, same_size).unwrap();
+        std::fs::rename(tmp, path).unwrap();
         match source.poll_follow().unwrap() {
             Some(LogUpdate::Replace(entries)) => {
                 assert_eq!(entries.len(), 2);
@@ -412,16 +400,13 @@ mod tests {
             }
             other => panic!("expected Replace on same-size rename rotation, got {other:?}"),
         }
-
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(tmp);
     }
 
     #[cfg(unix)]
     #[test]
     fn named_pipe_disables_follow_and_does_not_erase_loaded_lines() {
-        let fifo_path =
-            std::env::temp_dir().join(format!("jsonl_lens_fifo_test_{}.jsonl", std::process::id()));
+        let guard = TempFileGuard::unique("jsonl_lens_fifo_test");
+        let fifo_path = guard.to_path_buf();
         let _ = std::fs::remove_file(&fifo_path);
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo_path)
@@ -432,7 +417,7 @@ mod tests {
         let source = FileLogSource::new(fifo_path.clone());
         assert!(!source.supports_follow());
 
-        let writer_path = fifo_path.clone();
+        let writer_path = fifo_path;
         let writer = std::thread::spawn(move || {
             let mut f = OpenOptions::new().write(true).open(&writer_path).unwrap();
             writeln!(f, r#"{{"level":"INFO","msg":"fifo 1"}}"#).unwrap();
@@ -452,7 +437,5 @@ mod tests {
             reload_err.contains("not supported"),
             "unexpected reload error: {reload_err}"
         );
-
-        let _ = std::fs::remove_file(fifo_path);
     }
 }
