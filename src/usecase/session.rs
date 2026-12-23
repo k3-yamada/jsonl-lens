@@ -20,9 +20,13 @@ pub fn filter_entries(
         .collect()
 }
 
+/// Default cap on retained entries during long-running streaming/tailing so
+/// unbounded streams cannot exhaust memory.
+pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
+
 /// Application-layer state machine managing loaded log entries, active filters,
 /// level counts, and cursor selection without any UI framework dependency.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LogSession {
     entries: Arc<Vec<LogEntry>>,
     filtered_indices: Vec<usize>,
@@ -35,11 +39,32 @@ pub struct LogSession {
     selected_entry_idx: Option<usize>,
     /// Cached position of `selected_entry_idx` inside `filtered_indices`.
     selected_pos: Option<usize>,
+    max_entries: usize,
+}
+
+impl Default for LogSession {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(Vec::new()),
+            filtered_indices: Vec::new(),
+            counts: LevelCounts::default(),
+            filter: LogFilter::default(),
+            parsed_query: ParsedQuery::default(),
+            selected_entry_idx: None,
+            selected_pos: None,
+            max_entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
 }
 
 impl LogSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
     }
 
     pub fn from_entries(entries: Vec<LogEntry>) -> Self {
@@ -48,9 +73,13 @@ impl LogSession {
         session
     }
 
-    /// Replace all loaded entries (e.g. on initial load or reload), preserving
-    /// selection by `line_number` when the previously selected line still exists.
-    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) {
+    /// Replace all loaded entries (e.g. on initial load, reload, or file truncation),
+    /// preserving selection by `line_number` when the previously selected line still exists.
+    pub fn replace_entries(&mut self, mut entries: Vec<LogEntry>) {
+        if entries.len() > self.max_entries {
+            let drop_count = entries.len() - self.max_entries;
+            entries.drain(0..drop_count);
+        }
         let prev_line_number = self
             .selected_entry_idx
             .and_then(|idx| self.entries.get(idx))
@@ -74,6 +103,60 @@ impl LogSession {
                 })
         });
         self.rebuild_filtered();
+    }
+
+    /// Returns true if the current selection is at the last filtered row (or no rows exist yet).
+    pub fn is_at_end(&self) -> bool {
+        self.filtered_indices.is_empty()
+            || self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1))
+    }
+
+    /// Append newly arrived entries incrementally without rescanning existing rows.
+    /// Keeps selection and position unchanged when viewing older entries; if
+    /// `auto_follow` is true and the cursor was already at the end, advances
+    /// selection to the new last visible row.
+    pub fn append_entries(&mut self, new_entries: Vec<LogEntry>, auto_follow: bool) -> bool {
+        if new_entries.is_empty() {
+            return false;
+        }
+        let was_at_end = self.is_at_end();
+        let entries_mut = Arc::make_mut(&mut self.entries);
+        let start_idx = entries_mut.len();
+
+        for (offset, entry) in new_entries.into_iter().enumerate() {
+            self.counts.add_entry(&entry);
+            let idx = start_idx + offset;
+            if self
+                .filter
+                .matches_with_parsed_query(&entry, &self.parsed_query)
+            {
+                self.filtered_indices.push(idx);
+            }
+            entries_mut.push(entry);
+        }
+
+        // Enforce retention cap by dropping the oldest entries from the front.
+        if entries_mut.len() > self.max_entries {
+            let drop_count = entries_mut.len() - self.max_entries;
+            entries_mut.drain(0..drop_count);
+            self.counts = LevelCounts::from_entries(entries_mut);
+            self.selected_entry_idx = self
+                .selected_entry_idx
+                .map(|idx| idx.saturating_sub(drop_count));
+            self.rebuild_filtered();
+        } else if self.selected_pos.is_none() && !self.filtered_indices.is_empty() {
+            self.selected_pos = Some(0);
+            self.selected_entry_idx = Some(self.filtered_indices[0]);
+        }
+
+        if auto_follow && was_at_end && !self.filtered_indices.is_empty() {
+            let last = self.filtered_indices.len() - 1;
+            self.selected_pos = Some(last);
+            self.selected_entry_idx = Some(self.filtered_indices[last]);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn total_len(&self) -> usize {
@@ -538,5 +621,81 @@ malformed raw stderr line"#
         );
         assert_eq!(session.filter().query, "msg: service:checkout");
         assert_eq!(session.filtered_len(), 1);
+    }
+
+    #[test]
+    fn append_entries_preserves_older_selection_and_auto_follows_only_at_end() {
+        let mut session = LogSession::from_entries(parse_jsonl_str(
+            r#"{"level":"INFO","msg":"line 1"}
+{"level":"INFO","msg":"line 2"}"#,
+        ));
+
+        // Cursor starts at row 0 (older line, NOT at end)
+        assert_eq!(session.selected_pos(), Some(0));
+        assert!(!session.is_at_end());
+
+        let (batch1, next_line) = crate::domain::parser::parse_jsonl_bytes_from_line(
+            br#"{"level":"ERROR","msg":"line 3"}"#,
+            3,
+        );
+        assert_eq!(next_line, 4);
+        let followed = session.append_entries(batch1, true);
+        assert!(!followed);
+        assert_eq!(session.total_len(), 3);
+        assert_eq!(session.filtered_len(), 3);
+        assert_eq!(session.counts().error, 1);
+        assert_eq!(session.selected_pos(), Some(0));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(1));
+
+        // Move to the end, then append with auto_follow = true -> advances to new last row
+        session.select_last();
+        assert!(session.is_at_end());
+        let (batch2, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
+            br#"{"level":"WARN","msg":"line 4"}"#,
+            4,
+        );
+        let followed = session.append_entries(batch2, true);
+        assert!(followed);
+        assert_eq!(session.selected_pos(), Some(3));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
+
+        // Append with auto_follow = false while at end -> stays on line 4
+        let (batch3, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
+            br#"{"level":"INFO","msg":"line 5"}"#,
+            5,
+        );
+        let followed = session.append_entries(batch3, false);
+        assert!(!followed);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
+    }
+
+    #[test]
+    fn append_entries_enforces_max_entries_retention_cap() {
+        let mut session = LogSession::new().with_max_entries(3);
+        let entries = parse_jsonl_str(
+            r#"{"level":"INFO","msg":"1"}
+{"level":"WARN","msg":"2"}
+{"level":"ERROR","msg":"3"}"#,
+        );
+        session.append_entries(entries, true);
+        assert_eq!(session.total_len(), 3);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
+
+        let (more, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
+            b"{\"level\":\"DEBUG\",\"msg\":\"4\"}\n{\"level\":\"INFO\",\"msg\":\"5\"}\n",
+            4,
+        );
+        session.append_entries(more, true);
+        assert_eq!(session.total_len(), 3);
+        assert_eq!(session.filtered_len(), 3);
+        assert_eq!(
+            session.entry_at_filtered_pos(0).map(|e| e.line_number),
+            Some(3)
+        );
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(5));
+        assert_eq!(session.counts().error, 1);
+        assert_eq!(session.counts().debug, 1);
+        assert_eq!(session.counts().info, 1);
+        assert_eq!(session.counts().warn, 0);
     }
 }

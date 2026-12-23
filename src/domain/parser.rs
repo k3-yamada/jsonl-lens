@@ -11,20 +11,37 @@ const UTF8_BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
 /// invalid UTF-8 sequences line-by-line with lossy replacement instead of failing
 /// the entire stream.
 pub fn parse_jsonl_bytes(bytes: &[u8]) -> Vec<LogEntry> {
-    let bytes = bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(bytes);
-    bytes
-        .split(|&b| b == b'\n')
-        .enumerate()
-        .filter_map(|(ix, raw_slice)| {
-            let raw_slice = raw_slice.strip_suffix(b"\r").unwrap_or(raw_slice);
-            let cow = String::from_utf8_lossy(raw_slice);
-            if cow.trim().is_empty() {
-                return None;
-            }
-            let has_invalid_utf8 = matches!(cow, Cow::Owned(_));
-            Some(parse_line_with_flags(ix + 1, &cow, has_invalid_utf8))
-        })
-        .collect()
+    parse_jsonl_bytes_from_line(bytes, 1).0
+}
+
+/// Parse raw bytes starting at `start_line` (1-indexed), returning the parsed
+/// entries and the next 1-indexed line number for subsequent incremental reads.
+pub fn parse_jsonl_bytes_from_line(bytes: &[u8], start_line: usize) -> (Vec<LogEntry>, usize) {
+    let bytes = if start_line == 1 {
+        bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    let mut line_no = start_line;
+    let mut entries = Vec::new();
+    for raw_slice in bytes.split(|&b| b == b'\n') {
+        let raw_slice = raw_slice.strip_suffix(b"\r").unwrap_or(raw_slice);
+        let current_line = line_no;
+        line_no += 1;
+        let cow = String::from_utf8_lossy(raw_slice);
+        if cow.trim().is_empty() {
+            continue;
+        }
+        let has_invalid_utf8 = matches!(cow, Cow::Owned(_));
+        entries.push(parse_line_with_flags(current_line, &cow, has_invalid_utf8));
+    }
+    // `split` on a trailing `\n` yields an extra empty trailing slice; don't advance past it.
+    let next_line = if bytes.ends_with(b"\n") {
+        line_no.saturating_sub(1)
+    } else {
+        line_no
+    };
+    (entries, next_line)
 }
 
 pub fn parse_jsonl_str(content: &str) -> Vec<LogEntry> {

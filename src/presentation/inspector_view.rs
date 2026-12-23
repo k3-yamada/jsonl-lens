@@ -1,5 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
@@ -12,10 +14,12 @@ use crate::domain::timestamp::format_short_timestamp;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
 use crate::presentation::search_input::SearchInputBuffer;
-use crate::usecase::port::{LogExporter, LogSource};
+use crate::usecase::port::{LogExporter, LogSource, LogUpdate};
 use crate::usecase::session::{LogSession, filter_entries};
 
 const ASYNC_FILTER_THRESHOLD: usize = 2_000;
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FILE_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 actions!(
     jsonl_lens,
@@ -33,6 +37,7 @@ actions!(
         ToggleInvalidOnly,
         ResetFilters,
         ToggleSearch,
+        ToggleFollow,
         CopySelectedJson,
         CopyRawLine,
         CopyFilteredLines,
@@ -58,6 +63,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("7", ToggleInvalidOnly, Some("LogInspector")),
         KeyBinding::new("0", ResetFilters, Some("LogInspector")),
         KeyBinding::new("/", ToggleSearch, Some("LogInspector")),
+        KeyBinding::new("f", ToggleFollow, Some("LogInspector")),
         KeyBinding::new("c", CopySelectedJson, Some("LogInspector")),
         KeyBinding::new("shift-c", CopyRawLine, Some("LogInspector")),
         KeyBinding::new("e", ExportFiltered, Some("LogInspector")),
@@ -72,6 +78,7 @@ pub struct LogInspectorView {
     session: LogSession,
     search_input: SearchInputBuffer,
     search_focused: bool,
+    follow_mode: bool,
     loading: bool,
     searching: bool,
     load_error: Option<SharedString>,
@@ -80,28 +87,42 @@ pub struct LogInspectorView {
     scroll_handle: UniformListScrollHandle,
     _load_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
+    _stream_task: Option<Task<()>>,
+    _follow_task: Option<Task<()>>,
 }
 
 impl LogInspectorView {
     /// Creates a view backed by an injected `LogSource` port and loads entries asynchronously.
     pub fn new(source: Arc<dyn LogSource>, cx: &mut Context<Self>) -> Self {
         let label = source.label();
+        let is_streaming = source.is_streaming();
         let mut view = Self {
             source,
             exporter: None,
             session: LogSession::new(),
             search_input: SearchInputBuffer::new(),
             search_focused: false,
-            loading: true,
+            follow_mode: is_streaming,
+            loading: !is_streaming,
             searching: false,
             load_error: None,
-            status_message: format!("Loading {label}...").into(),
+            status_message: if is_streaming {
+                format!("Streaming from {label}...").into()
+            } else {
+                format!("Loading {label}...").into()
+            },
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
             _search_task: None,
+            _stream_task: None,
+            _follow_task: None,
         };
-        view.reload_async(cx);
+        if is_streaming {
+            view.start_streaming(cx);
+        } else {
+            view.reload_async(cx);
+        }
         view
     }
 
@@ -110,7 +131,133 @@ impl LogInspectorView {
         self
     }
 
+    fn start_streaming(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.source.start_stream() else {
+            return;
+        };
+        let label = self.source.label();
+
+        self._stream_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(update) => batch.push(update),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !batch.is_empty() {
+                    let ok = this.update(cx, |view, cx| {
+                        for update in batch {
+                            view.apply_log_update(update, cx);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+
+                if disconnected {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.load_error.is_none() {
+                            let total = view.session.total_len();
+                            view.status_message =
+                                format!("Stream ended ({total} lines from {label})").into();
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                cx.background_executor().timer(STREAM_POLL_INTERVAL).await;
+            }
+        }));
+    }
+
+    fn start_file_follow(&mut self, cx: &mut Context<Self>) {
+        if !self.source.supports_follow() {
+            return;
+        }
+        let source = Arc::clone(&self.source);
+        self._follow_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(FILE_FOLLOW_POLL_INTERVAL)
+                    .await;
+                let source_for_poll = Arc::clone(&source);
+                let result = cx
+                    .background_spawn(async move { source_for_poll.poll_follow() })
+                    .await;
+                let ok = this.update(cx, |view, cx| {
+                    if !view.follow_mode {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(update)) => {
+                            view.apply_log_update(update, cx);
+                            cx.notify();
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            view.apply_log_update(LogUpdate::Error(err), cx);
+                            cx.notify();
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn apply_log_update(&mut self, update: LogUpdate, _cx: &mut Context<Self>) {
+        let label = self.source.label();
+        match update {
+            LogUpdate::Replace(entries) => {
+                let total = entries.len();
+                self.load_error = None;
+                self.session.replace_entries(entries);
+                if self.follow_mode {
+                    self.session.select_last();
+                }
+                self.sync_scroll();
+                self.status_message = format!("Reloaded {total} lines from {label}").into();
+            }
+            LogUpdate::Append(entries) => {
+                self.load_error = None;
+                let auto_followed = self.session.append_entries(entries, self.follow_mode);
+                if auto_followed {
+                    self.sync_scroll();
+                }
+                let total = self.session.total_len();
+                self.status_message = if self.source.is_streaming() {
+                    format!("Streaming {total} lines from {label}").into()
+                } else {
+                    format!("Following {label} ({total} lines)").into()
+                };
+            }
+            LogUpdate::Error(err) => {
+                let err_msg: SharedString = err.into();
+                self.load_error = Some(err_msg.clone());
+                self.status_message = err_msg;
+            }
+        }
+    }
+
     pub fn reload_async(&mut self, cx: &mut Context<Self>) {
+        if self.source.is_streaming() {
+            self.status_message = "Streaming source updates automatically".into();
+            cx.notify();
+            return;
+        }
         let source = Arc::clone(&self.source);
         let label = source.label();
         self.loading = true;
@@ -130,6 +277,9 @@ impl LogInspectorView {
                         let total = entries.len();
                         view.load_error = None;
                         view.session.replace_entries(entries);
+                        if view.follow_mode {
+                            view.session.select_last();
+                        }
                         view.sync_scroll();
                         view.status_message = format!("Loaded {total} lines from {label}").into();
                     }
@@ -142,6 +292,10 @@ impl LogInspectorView {
                 cx.notify();
             });
         }));
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.follow_mode
     }
 
     pub fn selected_entry(&self) -> Option<&LogEntry> {
@@ -395,6 +549,28 @@ impl LogInspectorView {
         self.reload_async(cx);
     }
 
+    fn on_toggle_follow(&mut self, _: &ToggleFollow, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.source.supports_follow() && !self.source.is_streaming() {
+            self.status_message = "Follow mode is not supported for this source".into();
+            cx.notify();
+            return;
+        }
+        self.follow_mode = !self.follow_mode;
+        if self.follow_mode {
+            if self.session.select_last().is_some() {
+                self.sync_scroll();
+            }
+            if self.source.supports_follow() {
+                self.start_file_follow(cx);
+            }
+            self.status_message = "Follow mode ON".into();
+        } else {
+            self._follow_task = None;
+            self.status_message = "Follow mode OFF".into();
+        }
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -463,6 +639,8 @@ impl LogInspectorView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let source_label = self.source.label();
+        let can_follow = self.source.supports_follow() || self.source.is_streaming();
+        let following = self.follow_mode;
 
         div()
             .h(px(46.))
@@ -528,6 +706,34 @@ impl LogInspectorView {
                                 self.session.total_len()
                             )),
                     )
+                    .when(can_follow, |this| {
+                        this.child(
+                            div()
+                                .id("follow-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .when(following, |el| {
+                                    el.bg(rgb(theme::TEAL_BG))
+                                        .border_color(rgb(theme::TEAL))
+                                        .text_color(rgb(theme::TEAL))
+                                })
+                                .when(!following, |el| {
+                                    el.bg(rgb(theme::BG_SURFACE0))
+                                        .border_color(rgb(theme::BORDER))
+                                        .text_color(rgb(theme::TEXT_SUBTEXT))
+                                })
+                                .hover(|s| s.bg(rgb(theme::BG_SURFACE1)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_focused = false;
+                                    this.on_toggle_follow(&ToggleFollow, window, cx);
+                                }))
+                                .child(if following { "Follow: ON" } else { "Follow" }),
+                        )
+                    })
                     .child(
                         div()
                             .id("export-btn")
@@ -1247,6 +1453,7 @@ impl LogInspectorView {
                     .child(KeyHint::new("0", "Reset"))
                     .child(KeyHint::new("c/C", "Copy/Raw"))
                     .child(KeyHint::new("e/E", "Export"))
+                    .child(KeyHint::new("f", "Follow"))
                     .child(KeyHint::new("r", "Reload")),
             )
             .child(
@@ -1398,6 +1605,7 @@ impl Render for LogInspectorView {
             .on_action(cx.listener(Self::on_toggle_invalid_only))
             .on_action(cx.listener(Self::on_reset_filters))
             .on_action(cx.listener(Self::on_toggle_search))
+            .on_action(cx.listener(Self::on_toggle_follow))
             .on_action(cx.listener(Self::on_copy_selected))
             .on_action(cx.listener(Self::on_copy_raw_line))
             .on_action(cx.listener(Self::on_copy_filtered_lines))
@@ -1502,12 +1710,12 @@ mod tests {
         cx.simulate_keystrokes("/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
 
-        // Type ALL characters that overlap with shortcuts: c, g, G, j, k, r, 0-7, /
-        cx.simulate_input("cgGjkr01234567/");
+        // Type ALL characters that overlap with shortcuts: c, C, e, E, f, g, G, j, k, r, 0-7, /
+        cx.simulate_input("cCeEfgGjkr01234567/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
         assert_eq!(
             view.read_with(&cx, |v, _| v.query().to_string()),
-            "cgGjkr01234567/"
+            "cCeEfgGjkr01234567/"
         );
 
         // Exit search mode via Escape, then verify shortcuts work again (`0` resets filters, `j` moves down)
@@ -1839,5 +2047,77 @@ mod tests {
         );
         assert!(view.read_with(&cx, |v, _| v.search_input.marked_range().is_none()));
         assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
+    }
+
+    #[gpui::test]
+    async fn streaming_stdin_and_follow_preserves_older_selection(cx: &mut TestAppContext) {
+        use std::io::Cursor;
+
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::infra::stdin_source::StreamingStdinSource;
+        use crate::usecase::port::LogUpdate;
+
+        let input = concat!(
+            r#"{"level":"INFO","service":"stream","msg":"first"}"#,
+            "\n",
+            r#"{"level":"WARN","service":"stream","msg":"second"}"#,
+            "\n",
+        );
+        let source: Arc<dyn LogSource> = Arc::new(StreamingStdinSource::from_reader(Cursor::new(
+            input.as_bytes().to_vec(),
+        )));
+        let view = cx.new(|cx| LogInspectorView::new(source, cx));
+
+        // Streaming sources start in follow mode and drain until EOF without blocking creation.
+        assert!(view.read_with(cx, |v, _| v.is_following()));
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+            if view.read_with(cx, |v, _| v.filtered_len()) == 2 {
+                break;
+            }
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 2);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(2)
+        );
+
+        // Move to older line #1; incoming entries must NOT steal selection while reading history.
+        view.update(cx, |v, cx| v.select_pos(0, cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(1)
+        );
+
+        let (batch_a, _) = parse_jsonl_bytes_from_line(
+            br#"{"level":"ERROR","service":"stream","msg":"third"}"#,
+            3,
+        );
+        view.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Append(batch_a), cx)
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(1)
+        );
+
+        // Jump to the latest row; with follow_mode still ON, next arrival auto-advances to line #4.
+        view.update(cx, |v, cx| v.select_pos(2, cx));
+        let (batch_b, _) = parse_jsonl_bytes_from_line(
+            br#"{"level":"INFO","service":"stream","msg":"fourth"}"#,
+            4,
+        );
+        view.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Append(batch_b), cx)
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 4);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(4)
+        );
     }
 }
