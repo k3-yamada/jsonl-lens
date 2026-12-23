@@ -2,6 +2,8 @@ pub mod parser;
 pub mod query;
 pub mod timestamp;
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::domain::query::ParsedQuery;
@@ -44,13 +46,29 @@ impl LogLevel {
     }
 
     pub fn from_str_loose(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "error" | "err" | "fatal" | "critical" | "crit" | "panic" | "emerg" => Self::Error,
-            "warn" | "warning" => Self::Warn,
-            "info" | "information" | "notice" => Self::Info,
-            "debug" | "dbg" => Self::Debug,
-            "trace" | "verbose" => Self::Trace,
-            _ => Self::Unknown,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("error")
+            || trimmed.eq_ignore_ascii_case("err")
+            || trimmed.eq_ignore_ascii_case("fatal")
+            || trimmed.eq_ignore_ascii_case("critical")
+            || trimmed.eq_ignore_ascii_case("crit")
+            || trimmed.eq_ignore_ascii_case("panic")
+            || trimmed.eq_ignore_ascii_case("emerg")
+        {
+            Self::Error
+        } else if trimmed.eq_ignore_ascii_case("warn") || trimmed.eq_ignore_ascii_case("warning") {
+            Self::Warn
+        } else if trimmed.eq_ignore_ascii_case("info")
+            || trimmed.eq_ignore_ascii_case("information")
+            || trimmed.eq_ignore_ascii_case("notice")
+        {
+            Self::Info
+        } else if trimmed.eq_ignore_ascii_case("debug") || trimmed.eq_ignore_ascii_case("dbg") {
+            Self::Debug
+        } else if trimmed.eq_ignore_ascii_case("trace") || trimmed.eq_ignore_ascii_case("verbose") {
+            Self::Trace
+        } else {
+            Self::Unknown
         }
     }
 }
@@ -58,22 +76,33 @@ impl LogLevel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub line_number: usize,
-    pub timestamp: Option<String>,
+    pub timestamp: Option<Box<str>>,
+    pub(crate) timestamp_key: Option<Cow<'static, str>>,
     pub level: LogLevel,
-    pub target: Option<String>,
-    pub message: String,
+    pub(crate) level_raw: Option<(Cow<'static, str>, Box<str>)>,
+    pub target: Option<Box<str>>,
+    pub(crate) target_key: Option<Cow<'static, str>>,
+    pub message: Box<str>,
+    pub(crate) message_key: Option<Cow<'static, str>>,
     /// Structured fields displayed in the detail pane (excludes only actually consumed keys).
-    pub fields: Vec<(String, String)>,
-    /// All flattened original JSON key-value pairs (lowercased keys) for accurate `key:value` search.
-    pub(crate) searchable_fields: Vec<(String, String)>,
-    pub raw_json: String,
-    pub pretty_json: String,
+    pub fields: Box<[(Box<str>, Box<str>)]>,
+    pub raw_json: Box<str>,
     pub is_valid_json: bool,
     pub has_invalid_utf8: bool,
-    pub(crate) search_haystack: String,
 }
 
 impl LogEntry {
+    /// Format the raw JSON on demand for the detail pane or clipboard copy,
+    /// avoiding storing a pretty-printed copy for every line in memory.
+    pub fn format_pretty_json(&self) -> String {
+        if !self.is_valid_json {
+            return self.raw_json.to_string();
+        }
+        serde_json::from_str::<Value>(&self.raw_json)
+            .and_then(|v| serde_json::to_string_pretty(&v))
+            .unwrap_or_else(|_| self.raw_json.to_string())
+    }
+
     pub fn matches_query(&self, query: &str) -> bool {
         ParsedQuery::parse(query).matches(self)
     }
@@ -82,53 +111,138 @@ impl LogEntry {
         query.matches(self)
     }
 
-    pub(crate) fn matches_full_text(&self, needle: &str) -> bool {
-        if self.search_haystack.contains(needle) {
+    pub(crate) fn matches_full_text(&self, needle_lower: &str) -> bool {
+        if contains_ascii_icase(&self.raw_json, needle_lower) {
             return true;
         }
-        if !self.search_haystack.as_bytes().contains(&b'\\') {
+        if !self.raw_json.as_bytes().contains(&b'\\') {
             return false;
         }
+        if contains_ascii_icase(&self.message, needle_lower) {
+            return true;
+        }
         if self
-            .searchable_fields
-            .iter()
-            .any(|(k, v)| v.contains(needle) || k.contains(needle))
+            .target
+            .as_deref()
+            .is_some_and(|t| contains_ascii_icase(t, needle_lower))
         {
             return true;
         }
-        self.searchable_fields.is_empty() && self.message.to_ascii_lowercase().contains(needle)
+        if self
+            .timestamp
+            .as_deref()
+            .is_some_and(|t| contains_ascii_icase(t, needle_lower))
+        {
+            return true;
+        }
+        self.fields.iter().any(|(k, v)| {
+            contains_ascii_icase(v, needle_lower) || contains_ascii_icase(k, needle_lower)
+        })
     }
 
-    pub(crate) fn matches_field_query(&self, key: &str, val: &str) -> bool {
-        // 1. Match against original JSON keys (including flattened nested keys, parent prefixes, and tracing aliases) first.
-        if self.searchable_fields.iter().any(|(k, v)| {
-            let key_matches = k == key
-                || (!key.is_empty()
-                    && k.starts_with(key)
-                    && k.as_bytes().get(key.len()) == Some(&b'.'));
-            key_matches && (val.is_empty() && v.is_empty() || !val.is_empty() && v.contains(val))
+    pub(crate) fn matches_field_query(&self, key_lower: &str, val_lower: &str) -> bool {
+        // 1. Check consumed original keys (exact key or parent prefix at `.` boundary).
+        if let (Some(k), Some(v)) = (self.timestamp_key.as_deref(), self.timestamp.as_deref())
+            && key_matches_or_prefix(k, key_lower)
+            && value_matches(v, val_lower)
+        {
+            return true;
+        }
+        if let Some((k, v)) = &self.level_raw
+            && key_matches_or_prefix(k, key_lower)
+            && value_matches(v, val_lower)
+        {
+            return true;
+        }
+        if let (Some(k), Some(v)) = (self.target_key.as_deref(), self.target.as_deref())
+            && key_matches_or_prefix(k, key_lower)
+            && value_matches(v, val_lower)
+        {
+            return true;
+        }
+        if let Some(k) = self.message_key.as_deref()
+            && key_matches_or_prefix(k, key_lower)
+            && value_matches(&self.message, val_lower)
+        {
+            return true;
+        }
+
+        // 2. Check structured fields (also matching `fields.<key>` when unprefixed during parsing).
+        let unprefixed_query = key_lower.strip_prefix("fields.");
+        if self.fields.iter().any(|(k, v)| {
+            let matched_key = key_matches_or_prefix(k, key_lower)
+                || unprefixed_query.is_some_and(|uq| key_matches_or_prefix(k, uq));
+            matched_key && value_matches(v, val_lower)
         }) {
             return true;
         }
 
-        // 2. Fall back to normalized aliases.
-        if val.is_empty() {
+        // 3. Fall back to normalized aliases.
+        if val_lower.is_empty() {
             return false;
         }
-        match key {
-            "level" | "lvl" | "severity" => self.level.label().to_ascii_lowercase().contains(val),
+        match key_lower {
+            "level" | "lvl" | "severity" => contains_ascii_icase(self.level.label(), val_lower),
             "target" | "service" => self
                 .target
                 .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(val)),
-            "msg" | "message" => self.message.to_ascii_lowercase().contains(val),
+                .is_some_and(|t| contains_ascii_icase(t, val_lower)),
+            "msg" | "message" => contains_ascii_icase(&self.message, val_lower),
             "timestamp" | "time" | "ts" => self
                 .timestamp
                 .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(val)),
+                .is_some_and(|t| contains_ascii_icase(t, val_lower)),
             _ => false,
         }
     }
+}
+
+#[inline]
+fn key_matches_or_prefix(field_key: &str, query_key_lower: &str) -> bool {
+    let f_bytes = field_key.as_bytes();
+    let q_bytes = query_key_lower.as_bytes();
+    if f_bytes.len() == q_bytes.len() {
+        return field_key.eq_ignore_ascii_case(query_key_lower);
+    }
+    if !q_bytes.is_empty() && f_bytes.len() > q_bytes.len() && f_bytes[q_bytes.len()] == b'.' {
+        return f_bytes[..q_bytes.len()].eq_ignore_ascii_case(q_bytes);
+    }
+    false
+}
+
+#[inline]
+fn value_matches(field_val: &str, query_val_lower: &str) -> bool {
+    if query_val_lower.is_empty() {
+        field_val.is_empty()
+    } else {
+        contains_ascii_icase(field_val, query_val_lower)
+    }
+}
+
+/// Allocation-free ASCII case-insensitive substring check where `needle_lower`
+/// is already lowercased.
+#[inline]
+pub(crate) fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lower = n[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first_lower || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
