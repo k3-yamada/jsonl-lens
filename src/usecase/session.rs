@@ -1,11 +1,30 @@
+use std::sync::Arc;
+
 use crate::domain::query::{ParsedQuery, close_unclosed_quote, format_field_filter_token};
 use crate::domain::{LevelCounts, LogEntry, LogFilter};
+
+/// Pure filtering function safe to run on a background thread.
+pub fn filter_entries(
+    entries: &[LogEntry],
+    filter: &LogFilter,
+    parsed_query: &ParsedQuery,
+) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, entry)| {
+            filter
+                .matches_with_parsed_query(entry, parsed_query)
+                .then_some(ix)
+        })
+        .collect()
+}
 
 /// Application-layer state machine managing loaded log entries, active filters,
 /// level counts, and cursor selection without any UI framework dependency.
 #[derive(Debug, Default)]
 pub struct LogSession {
-    entries: Vec<LogEntry>,
+    entries: Arc<Vec<LogEntry>>,
     filtered_indices: Vec<usize>,
     counts: LevelCounts,
     filter: LogFilter,
@@ -37,7 +56,7 @@ impl LogSession {
             .and_then(|idx| self.entries.get(idx))
             .map(|e| e.line_number);
         self.counts = LevelCounts::from_entries(&entries);
-        self.entries = entries;
+        self.entries = Arc::new(entries);
         self.selected_entry_idx = prev_line_number.and_then(|line_no| {
             self.entries
                 .iter()
@@ -122,59 +141,56 @@ impl LogSession {
         self.select_pos(last)
     }
 
-    pub fn toggle_error(&mut self) {
+    /// Snapshot the current entries and filter state for background filtering.
+    pub fn snapshot_for_search(&self) -> (Arc<Vec<LogEntry>>, LogFilter, ParsedQuery) {
+        (
+            Arc::clone(&self.entries),
+            self.filter.clone(),
+            self.parsed_query.clone(),
+        )
+    }
+
+    pub fn toggle_error_state(&mut self) {
         self.filter.show_error = !self.filter.show_error;
-        self.rebuild_filtered();
     }
 
-    pub fn toggle_warn(&mut self) {
+    pub fn toggle_warn_state(&mut self) {
         self.filter.show_warn = !self.filter.show_warn;
-        self.rebuild_filtered();
     }
 
-    pub fn toggle_info(&mut self) {
+    pub fn toggle_info_state(&mut self) {
         self.filter.show_info = !self.filter.show_info;
-        self.rebuild_filtered();
     }
 
-    pub fn toggle_debug(&mut self) {
+    pub fn toggle_debug_state(&mut self) {
         self.filter.show_debug = !self.filter.show_debug;
-        self.rebuild_filtered();
     }
 
-    pub fn toggle_invalid_only(&mut self) {
+    pub fn toggle_invalid_only_state(&mut self) {
         self.filter.only_invalid_json = !self.filter.only_invalid_json;
-        self.rebuild_filtered();
     }
 
-    pub fn reset_filters(&mut self) {
+    pub fn reset_filters_state(&mut self) {
         self.filter = LogFilter::default();
         self.parsed_query = ParsedQuery::default();
-        self.rebuild_filtered();
     }
 
-    pub fn set_query(&mut self, query: impl Into<String>) {
+    pub fn set_query_state(&mut self, query: impl Into<String>) {
         self.filter.query = query.into();
         self.parsed_query = ParsedQuery::parse(&self.filter.query);
-        self.rebuild_filtered();
     }
 
-    pub fn push_query_str(&mut self, text: &str) {
+    pub fn push_query_str_state(&mut self, text: &str) {
         self.filter.query.push_str(text);
         self.parsed_query = ParsedQuery::parse(&self.filter.query);
-        self.rebuild_filtered();
     }
 
-    pub fn pop_query_char(&mut self) {
+    pub fn pop_query_char_state(&mut self) {
         self.filter.query.pop();
         self.parsed_query = ParsedQuery::parse(&self.filter.query);
-        self.rebuild_filtered();
     }
 
-    /// Append a positive `key:value` click-filter token unless an equivalent
-    /// non-negated field filter is already present in the parsed query.
-    /// Returns `Some(token)` when appended, or `None` when skipped as duplicate.
-    pub fn append_field_filter(&mut self, key: &str, value: &str) -> Option<String> {
+    pub fn append_field_filter_state(&mut self, key: &str, value: &str) -> Option<String> {
         if self.parsed_query.contains_positive_field_filter(key, value) {
             return None;
         }
@@ -185,21 +201,73 @@ impl LogSession {
         } else {
             format!("{existing} {token}")
         };
-        self.set_query(next);
+        self.set_query_state(next);
         Some(token)
     }
 
-    fn rebuild_filtered(&mut self) {
-        self.filtered_indices = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, entry)| {
-                self.filter
-                    .matches_with_parsed_query(entry, &self.parsed_query)
-                    .then_some(ix)
-            })
-            .collect();
+    pub fn toggle_error(&mut self) {
+        self.toggle_error_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_warn(&mut self) {
+        self.toggle_warn_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_info(&mut self) {
+        self.toggle_info_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_debug(&mut self) {
+        self.toggle_debug_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_invalid_only(&mut self) {
+        self.toggle_invalid_only_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn reset_filters(&mut self) {
+        self.reset_filters_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.set_query_state(query);
+        self.rebuild_filtered();
+    }
+
+    pub fn push_query_str(&mut self, text: &str) {
+        self.push_query_str_state(text);
+        self.rebuild_filtered();
+    }
+
+    pub fn pop_query_char(&mut self) {
+        self.pop_query_char_state();
+        self.rebuild_filtered();
+    }
+
+    /// Append a positive `key:value` click-filter token unless an equivalent
+    /// non-negated field filter is already present in the parsed query.
+    /// Returns `Some(token)` when appended, or `None` when skipped as duplicate.
+    pub fn append_field_filter(&mut self, key: &str, value: &str) -> Option<String> {
+        let token = self.append_field_filter_state(key, value)?;
+        self.rebuild_filtered();
+        Some(token)
+    }
+
+    pub fn rebuild_filtered(&mut self) {
+        let indices = filter_entries(&self.entries, &self.filter, &self.parsed_query);
+        self.apply_filtered_indices(indices);
+    }
+
+    /// Apply precomputed filtered indices (e.g. from a background search task)
+    /// while preserving selection on the same entry or nearest surviving neighbor.
+    pub fn apply_filtered_indices(&mut self, filtered_indices: Vec<usize>) {
+        self.filtered_indices = filtered_indices;
 
         if self.filtered_indices.is_empty() {
             // Keep `selected_entry_idx` intact so clearing or editing a transient
@@ -266,14 +334,14 @@ malformed raw stderr line"#
         // Select "C" (index 2)
         session.select_pos(2);
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("C")
         );
 
         // Hide ERROR ("B"): "C" remains visible and MUST stay selected (now at filtered pos 1)
         session.toggle_error();
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("C")
         );
         assert_eq!(session.selected_pos(), Some(1));
@@ -281,7 +349,7 @@ malformed raw stderr line"#
         // Re-enable ERROR: "C" MUST stay selected (back at filtered pos 2)
         session.reset_filters();
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("C")
         );
         assert_eq!(session.selected_pos(), Some(2));
@@ -290,13 +358,13 @@ malformed raw stderr line"#
         session.set_query("service:checkout status:504");
         assert_eq!(session.filtered_len(), 1);
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("B")
         );
 
         session.reset_filters();
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("B")
         );
         assert_eq!(session.selected_pos(), Some(1));
@@ -317,7 +385,7 @@ malformed raw stderr line"#
         session.replace_entries(reloaded);
         assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("C")
         );
     }
@@ -328,7 +396,7 @@ malformed raw stderr line"#
         // Select "B" (index 1, service:checkout)
         session.select_pos(1);
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("B")
         );
 
@@ -341,7 +409,7 @@ malformed raw stderr line"#
                 session.filter().query
             );
             assert_eq!(
-                session.selected_entry().map(|e| e.message.as_str()),
+                session.selected_entry().map(|e| e.message.as_ref()),
                 Some("B"),
                 "selection should remain on B while typing `{}`",
                 session.filter().query
@@ -356,7 +424,7 @@ malformed raw stderr line"#
 
         session.reset_filters();
         assert_eq!(
-            session.selected_entry().map(|e| e.message.as_str()),
+            session.selected_entry().map(|e| e.message.as_ref()),
             Some("B")
         );
         assert_eq!(session.selected_pos(), Some(1));

@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
@@ -45,38 +44,36 @@ pub fn parse_line(line_number: usize, raw_line: &str) -> LogEntry {
 fn parse_line_with_flags(line_number: usize, raw_line: &str, has_invalid_utf8: bool) -> LogEntry {
     let trimmed = raw_line.trim();
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(map)) => parse_object_entry(line_number, trimmed, map, has_invalid_utf8),
-        Ok(other) => {
-            let pretty_json =
-                serde_json::to_string_pretty(&other).unwrap_or_else(|_| trimmed.to_string());
-            LogEntry {
-                line_number,
-                timestamp: None,
-                level: LogLevel::Unknown,
-                target: None,
-                message: format_compact_value(&other),
-                fields: Vec::new(),
-                searchable_fields: Vec::new(),
-                raw_json: trimmed.to_string(),
-                pretty_json,
-                is_valid_json: true,
-                has_invalid_utf8,
-                search_haystack: trimmed.to_ascii_lowercase(),
-            }
-        }
+        Ok(Value::Object(map)) => parse_object_entry(line_number, trimmed, &map, has_invalid_utf8),
+        Ok(other) => LogEntry {
+            line_number,
+            timestamp: None,
+            timestamp_key: None,
+            level: LogLevel::Unknown,
+            level_raw: None,
+            target: None,
+            target_key: None,
+            message: format_compact_value(&other).into_boxed_str(),
+            message_key: None,
+            fields: Box::new([]),
+            raw_json: trimmed.into(),
+            is_valid_json: true,
+            has_invalid_utf8,
+        },
         Err(_) => LogEntry {
             line_number,
             timestamp: None,
+            timestamp_key: None,
             level: LogLevel::Unknown,
-            target: Some("raw".to_string()),
-            message: trimmed.to_string(),
-            fields: Vec::new(),
-            searchable_fields: Vec::new(),
-            raw_json: trimmed.to_string(),
-            pretty_json: trimmed.to_string(),
+            level_raw: None,
+            target: Some("raw".into()),
+            target_key: None,
+            message: trimmed.into(),
+            message_key: None,
+            fields: Box::new([]),
+            raw_json: trimmed.into(),
             is_valid_json: false,
             has_invalid_utf8,
-            search_haystack: trimmed.to_ascii_lowercase(),
         },
     }
 }
@@ -84,29 +81,44 @@ fn parse_line_with_flags(line_number: usize, raw_line: &str, has_invalid_utf8: b
 fn parse_object_entry(
     line_number: usize,
     trimmed: &str,
-    map: Map<String, Value>,
+    map: &Map<String, Value>,
     has_invalid_utf8: bool,
 ) -> LogEntry {
-    let mut flattened: Vec<(String, Value)> = Vec::new();
-    flatten_object(&map, "", 0, &mut flattened);
+    let mut flattened: Vec<(Cow<'_, str>, &Value)> = Vec::with_capacity(map.len());
+    flatten_object(map, "", 0, &mut flattened);
 
-    let mut consumed_keys: HashSet<String> = HashSet::new();
+    let mut consumed: [Option<usize>; 4] = [None; 4];
 
-    let timestamp = take_first_string(
+    let (timestamp_key, timestamp) = match take_first_entry(
         &flattened,
         &["timestamp", "time", "ts", "@timestamp", "datetime", "date"],
-        &mut consumed_keys,
-    );
+    ) {
+        Some((idx, key, val)) => {
+            consumed[0] = Some(idx);
+            (
+                Some(intern_meta_key(key)),
+                Some(format_compact_value(val).into_boxed_str()),
+            )
+        }
+        None => (None, None),
+    };
 
-    let level = take_first_value(
-        &flattened,
-        &["level", "severity", "lvl", "log.level"],
-        &mut consumed_keys,
-    )
-    .map(LogLevel::from_value)
-    .unwrap_or(LogLevel::Unknown);
+    let (level, level_raw) =
+        match take_first_entry(&flattened, &["level", "severity", "lvl", "log.level"]) {
+            Some((idx, key, val)) => {
+                consumed[1] = Some(idx);
+                (
+                    LogLevel::from_value(val),
+                    Some((
+                        intern_meta_key(key),
+                        format_compact_value(val).into_boxed_str(),
+                    )),
+                )
+            }
+            None => (LogLevel::Unknown, None),
+        };
 
-    let target = take_first_string(
+    let (target_key, target) = match take_first_entry(
         &flattened,
         &[
             "target",
@@ -117,11 +129,22 @@ fn parse_object_entry(
             "component",
             "name",
         ],
-        &mut consumed_keys,
-    )
-    .or_else(|| map.get("service").map(format_compact_value));
+    ) {
+        Some((idx, key, val)) => {
+            consumed[2] = Some(idx);
+            (
+                Some(intern_meta_key(key)),
+                Some(format_compact_value(val).into_boxed_str()),
+            )
+        }
+        None => (
+            None,
+            map.get("service")
+                .map(|v| format_compact_value(v).into_boxed_str()),
+        ),
+    };
 
-    let message = take_first_string(
+    let (message_key, message) = match take_first_entry(
         &flattened,
         &[
             "message",
@@ -135,120 +158,130 @@ fn parse_object_entry(
             "err.message",
             "err.msg",
         ],
-        &mut consumed_keys,
-    )
-    .or_else(|| {
-        map.get("event")
-            .or_else(|| map.get("error"))
-            .or_else(|| map.get("err"))
-            .map(format_compact_value)
-    })
-    .unwrap_or_else(|| trimmed.to_string());
-
-    // Build searchable_fields from ALL flattened original keys + tracing `fields.*` unprefixed aliases.
-    let mut searchable_fields: Vec<(String, String)> = Vec::with_capacity(flattened.len());
-    let top_level_keys: HashSet<String> = map.keys().map(|k| k.to_ascii_lowercase()).collect();
-
-    for (k, v) in &flattened {
-        let val_str = format_compact_value(v);
-        let key_lower = k.to_ascii_lowercase();
-        let val_lower = val_str.to_ascii_lowercase();
-        searchable_fields.push((key_lower.clone(), val_lower.clone()));
-
-        if let Some(unprefixed) = key_lower.strip_prefix("fields.")
-            && !unprefixed.is_empty()
-            && !top_level_keys.contains(unprefixed)
-        {
-            searchable_fields.push((unprefixed.to_string(), val_lower));
+    ) {
+        Some((idx, key, val)) => {
+            consumed[3] = Some(idx);
+            (
+                Some(intern_meta_key(key)),
+                format_compact_value(val).into_boxed_str(),
+            )
         }
+        None => {
+            let fallback = map
+                .get("event")
+                .or_else(|| map.get("error"))
+                .or_else(|| map.get("err"))
+                .map(|v| format_compact_value(v).into_boxed_str())
+                .unwrap_or_else(|| trimmed.into());
+            (None, fallback)
+        }
+    };
+
+    let mut fields: Vec<(Box<str>, Box<str>)> =
+        Vec::with_capacity(flattened.len().saturating_sub(4));
+    for (idx, (k, v)) in flattened.iter().enumerate() {
+        if consumed.contains(&Some(idx)) {
+            continue;
+        }
+        let display_key: Box<str> = if let Some(unprefixed) = k.strip_prefix("fields.")
+            && !unprefixed.is_empty()
+            && !map.keys().any(|tk| tk.eq_ignore_ascii_case(unprefixed))
+        {
+            unprefixed.into()
+        } else {
+            k.as_ref().into()
+        };
+        fields.push((display_key, format_compact_value(v).into_boxed_str()));
     }
-
-    // Build display fields excluding ONLY the keys that were actually consumed above.
-    let mut fields: Vec<(String, String)> = flattened
-        .iter()
-        .filter(|(k, _)| !consumed_keys.contains(k.as_str()))
-        .map(|(k, v)| {
-            let display_key = if let Some(unprefixed) = k.strip_prefix("fields.")
-                && !unprefixed.is_empty()
-                && !top_level_keys.contains(&unprefixed.to_ascii_lowercase())
-            {
-                unprefixed.to_string()
-            } else {
-                k.clone()
-            };
-            (display_key, format_compact_value(v))
-        })
-        .collect();
     fields.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let pretty_json =
-        serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| trimmed.to_string());
 
     LogEntry {
         line_number,
         timestamp,
+        timestamp_key,
         level,
+        level_raw,
         target,
+        target_key,
         message,
-        fields,
-        searchable_fields,
-        raw_json: trimmed.to_string(),
-        pretty_json,
+        message_key,
+        fields: fields.into_boxed_slice(),
+        raw_json: trimmed.into(),
         is_valid_json: true,
         has_invalid_utf8,
-        search_haystack: trimmed.to_ascii_lowercase(),
     }
 }
 
-fn flatten_object(
-    map: &Map<String, Value>,
+fn flatten_object<'a>(
+    map: &'a Map<String, Value>,
     prefix: &str,
     depth: usize,
-    out: &mut Vec<(String, Value)>,
+    out: &mut Vec<(Cow<'a, str>, &'a Value)>,
 ) {
     for (k, v) in map {
-        let full_key = if prefix.is_empty() {
-            k.clone()
+        let full_key: Cow<'a, str> = if prefix.is_empty() {
+            Cow::Borrowed(k.as_str())
         } else {
-            format!("{prefix}.{k}")
+            Cow::Owned(format!("{prefix}.{k}"))
         };
         match v {
             Value::Object(child) if depth < MAX_NEST_DEPTH && !child.is_empty() => {
                 flatten_object(child, &full_key, depth + 1, out);
             }
             other => {
-                out.push((full_key, other.clone()));
+                out.push((full_key, other));
             }
         }
     }
 }
 
-fn take_first_value<'a>(
-    flattened: &'a [(String, Value)],
+fn take_first_entry<'a>(
+    flattened: &'a [(Cow<'a, str>, &'a Value)],
     candidates: &[&str],
-    consumed: &mut HashSet<String>,
-) -> Option<&'a Value> {
+) -> Option<(usize, &'a str, &'a Value)> {
     for &candidate in candidates {
-        if let Some((actual_key, value)) = flattened
+        if let Some((idx, (actual_key, value))) = flattened
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(candidate))
+            .enumerate()
+            .find(|(_, (k, _))| k.eq_ignore_ascii_case(candidate))
         {
-            consumed.insert(actual_key.clone());
-            return Some(value);
+            return Some((idx, actual_key.as_ref(), *value));
         }
     }
     None
 }
 
-fn take_first_string(
-    flattened: &[(String, Value)],
-    candidates: &[&str],
-    consumed: &mut HashSet<String>,
-) -> Option<String> {
-    take_first_value(flattened, candidates, consumed).map(|v| match v {
-        Value::String(s) => s.clone(),
-        other => format_compact_value(other),
-    })
+fn intern_meta_key(key: &str) -> Cow<'static, str> {
+    match key {
+        "timestamp" => Cow::Borrowed("timestamp"),
+        "time" => Cow::Borrowed("time"),
+        "ts" => Cow::Borrowed("ts"),
+        "@timestamp" => Cow::Borrowed("@timestamp"),
+        "datetime" => Cow::Borrowed("datetime"),
+        "date" => Cow::Borrowed("date"),
+        "level" => Cow::Borrowed("level"),
+        "severity" => Cow::Borrowed("severity"),
+        "lvl" => Cow::Borrowed("lvl"),
+        "log.level" => Cow::Borrowed("log.level"),
+        "target" => Cow::Borrowed("target"),
+        "service" => Cow::Borrowed("service"),
+        "service.name" => Cow::Borrowed("service.name"),
+        "logger" => Cow::Borrowed("logger"),
+        "module" => Cow::Borrowed("module"),
+        "component" => Cow::Borrowed("component"),
+        "name" => Cow::Borrowed("name"),
+        "message" => Cow::Borrowed("message"),
+        "msg" => Cow::Borrowed("msg"),
+        "fields.message" => Cow::Borrowed("fields.message"),
+        "event" => Cow::Borrowed("event"),
+        "error" => Cow::Borrowed("error"),
+        "error.message" => Cow::Borrowed("error.message"),
+        "error.msg" => Cow::Borrowed("error.msg"),
+        "err" => Cow::Borrowed("err"),
+        "err.message" => Cow::Borrowed("err.message"),
+        "err.msg" => Cow::Borrowed("err.msg"),
+        other => Cow::Owned(other.to_string()),
+    }
 }
 
 fn format_compact_value(value: &Value) -> String {
@@ -275,7 +308,7 @@ mod tests {
             1,
             r#"{"timestamp":"2026-12-22T22:29:53.916579Z","level":"INFO","fields":{"message":"server started","port":8080},"target":"bench"}"#,
         );
-        assert_eq!(tracing_entry.message, "server started");
+        assert_eq!(tracing_entry.message.as_ref(), "server started");
         assert_eq!(tracing_entry.level, LogLevel::Info);
         assert_eq!(tracing_entry.target.as_deref(), Some("bench"));
         assert!(tracing_entry.matches_query("port:8080"));
@@ -284,7 +317,7 @@ mod tests {
             tracing_entry
                 .fields
                 .iter()
-                .any(|(k, v)| k == "port" && v == "8080")
+                .any(|(k, v)| k.as_ref() == "port" && v.as_ref() == "8080")
         );
 
         // pino default output
@@ -293,7 +326,7 @@ mod tests {
             r#"{"level":30,"time":1766376070102,"pid":42,"hostname":"web-1","msg":"request completed"}"#,
         );
         assert_eq!(pino_entry.level, LogLevel::Info);
-        assert_eq!(pino_entry.message, "request completed");
+        assert_eq!(pino_entry.message.as_ref(), "request completed");
         assert_eq!(pino_entry.timestamp.as_deref(), Some("1766376070102"));
         assert!(pino_entry.matches_query("hostname:web-1"));
 
@@ -303,7 +336,7 @@ mod tests {
             r#"{"level":"error","ts":1766376070.102,"caller":"app/main.go:42","msg":"db connect failed","err":{"code":"E1"}}"#,
         );
         assert_eq!(zap_entry.level, LogLevel::Error);
-        assert_eq!(zap_entry.message, "db connect failed");
+        assert_eq!(zap_entry.message.as_ref(), "db connect failed");
         assert!(zap_entry.matches_query("err.code:E1"));
 
         // Go log/slog default JSON output
@@ -312,7 +345,7 @@ mod tests {
             r#"{"time":"2026-12-22T04:01:10.102Z","level":"WARN","msg":"slow query","log":{"level":"error"},"duration_ms":350}"#,
         );
         assert_eq!(slog_entry.level, LogLevel::Warn);
-        assert_eq!(slog_entry.message, "slow query");
+        assert_eq!(slog_entry.message.as_ref(), "slow query");
         assert!(slog_entry.matches_query("duration_ms:350"));
 
         // Nested log.level extraction
@@ -336,7 +369,7 @@ mod tests {
             entry
                 .fields
                 .iter()
-                .any(|(k, v)| k == "logger" && v == "db.pool")
+                .any(|(k, v)| k.as_ref() == "logger" && v.as_ref() == "db.pool")
         );
     }
 
@@ -354,10 +387,10 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert!(entries[0].is_valid_json);
         assert!(!entries[0].has_invalid_utf8);
-        assert_eq!(entries[0].message, "first");
+        assert_eq!(entries[0].message.as_ref(), "first");
 
         assert!(entries[1].has_invalid_utf8);
-        assert_eq!(entries[2].message, "third");
+        assert_eq!(entries[2].message.as_ref(), "third");
         assert!(!entries[2].has_invalid_utf8);
     }
 
@@ -367,12 +400,12 @@ mod tests {
             1,
             r#"{"level":"error","error":{"message":"boom","code":"E1"}}"#,
         );
-        assert_eq!(error_obj.message, "boom");
+        assert_eq!(error_obj.message.as_ref(), "boom");
         assert!(
             error_obj
                 .fields
                 .iter()
-                .any(|(k, v)| k == "error.code" && v == "E1")
+                .any(|(k, v)| k.as_ref() == "error.code" && v.as_ref() == "E1")
         );
         assert!(error_obj.matches_query("error:boom"));
         assert!(error_obj.matches_query("error:E1"));
@@ -390,24 +423,24 @@ mod tests {
         assert!(err_obj.matches_query("err:E1"));
 
         let error_no_msg = parse_line(4, r#"{"level":"error","error":{"code":"E1"}}"#);
-        assert_eq!(error_no_msg.message, r#"{"code":"E1"}"#);
+        assert_eq!(error_no_msg.message.as_ref(), r#"{"code":"E1"}"#);
         assert!(
             error_no_msg
                 .fields
                 .iter()
-                .any(|(k, v)| k == "error.code" && v == "E1")
+                .any(|(k, v)| k.as_ref() == "error.code" && v.as_ref() == "E1")
         );
 
         let no_dot_boundary = parse_line(5, r#"{"level":"info","error_code":"E1"}"#);
         assert!(!no_dot_boundary.matches_query("error:E1"));
 
         let event_obj = parse_line(6, r#"{"level":"info","event":{"action":"login"}}"#);
-        assert_eq!(event_obj.message, r#"{"action":"login"}"#);
+        assert_eq!(event_obj.message.as_ref(), r#"{"action":"login"}"#);
         assert!(
             event_obj
                 .fields
                 .iter()
-                .any(|(k, v)| k == "event.action" && v == "login")
+                .any(|(k, v)| k.as_ref() == "event.action" && v.as_ref() == "login")
         );
         assert!(event_obj.matches_query("event:login"));
         assert!(event_obj.matches_query("event.action:login"));
