@@ -8,13 +8,79 @@ Modern backend services (`tracing`, `pino`, `zap`, `slog`), containers, and AI c
 
 **JSONL Lens** solves this with:
 - **120 FPS virtualized scrolling** via GPUI's `uniform_list`
-- **Asynchronous loading** on GPUI's background executor (`cx.background_spawn`)
-- **Multiple input sources**: local file path, piped `stdin` (`docker logs app | jsonl-lens`), or built-in sample logs
-- **Automatic schema normalization** across common timestamp, level (including `pino` numeric levels `10`–`50`), service/target, and message fields
-- **Malformed JSON isolation** so raw `stderr` lines aren't lost and can be filtered with one key (`5`)
-- **Structured & negation search** supporting multi-term AND queries, `key:value` / `key=value` (e.g. `url=http://x/y`), double-quoted/escaped values and keys (`reason:"out of stock"`, `"k8s:app":web`, `"order created"`), and `-exclude` syntax (e.g. `service:checkout -reason:"out of stock"`), plus click-to-filter on structured fields in the detail pane
-  - Bare `key:` / `key=` without a value is ignored as an incomplete filter while typing; wrap literal text containing `:` or `=` in double quotes (e.g. `"error:"` to match `Error: failed`), and use `key:""` to match explicitly empty values
-- **Keyboard-first workflow** (`j`/`k` navigation, `g`/`G` top/bottom, `1`–`5` filter toggles, `/` search, `0` reset, `c` copy formatted JSON, `r` reload)
+- **Asynchronous loading & background search** with automatic cancellation of stale queries
+- **Streaming `stdin` & live file tailing (`Follow` mode)**: open piped streams (`tail -f app.jsonl | jsonl-lens`) immediately without waiting for EOF, or toggle live file following (`f`) with rotation/truncation detection
+- **Automatic schema normalization** across common timestamp, level (including `pino` numeric levels `10`–`50`, `slog` offset levels, and GCP `ALERT`/`EMERGENCY`), service/target, and message fields
+- **Complete level filtering**: independent toggles for `ERROR` (`1`), `WARN` (`2`), `INFO` (`3`), `DEBUG` (`4`), `TRACE` (`5`), `OTHER` (`6`), and `INVALID JSON` (`7`), plus `Alt+Click` solo mode
+- **Structured & negation search** with full IME, clipboard paste (`Cmd`/`Ctrl+V`), cursor editing, multi-term AND queries, `key:value` / `key=value` (e.g. `url=http://x/y`), double-quoted/escaped values and keys (`reason:"out of stock"`, `"k8s:app":web`, `"order created"`), and `-exclude` syntax, plus click-to-filter and `Alt+Click` value copy on structured fields
+- **Verbatim raw copy & JSONL export**: copy formatted JSON (`c`), copy verbatim original JSONL line (`C` / `Shift+C`), export filtered raw lines to `.jsonl` (`e`), or copy all filtered raw lines to clipboard (`E` / `Shift+E`)
+
+## Requirements
+
+- **Rust**: `1.100` or newer (`rust-version = "1.100"`, required by `gpui` 0.3 / `gpui-macros` 0.3)
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+- **Linux (Ubuntu / Debian)**: install the GPUI system libraries before building:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libvulkan-dev \
+  libxkbcommon-dev \
+  libxkbcommon-x11-dev \
+  libwayland-dev \
+  libxcb1-dev \
+  libfontconfig1-dev \
+  pkg-config
+```
+
+## Installation
+
+### From source via Cargo
+
+```bash
+cargo install --git https://github.com/k3-yamada/jsonl-lens
+```
+
+### Prebuilt binaries
+
+Prebuilt archives for Linux (`x86_64-unknown-linux-gnu`) and macOS (`aarch64-apple-darwin`) are published on [GitHub Releases](https://github.com/k3-yamada/jsonl-lens/releases) for every `v*` tag.
+
+## Usage
+
+```bash
+# Show CLI usage or version (exits without opening a window)
+jsonl-lens --help
+jsonl-lens --version
+
+# Inspect a local .jsonl / .ndjson file
+jsonl-lens /path/to/app.jsonl
+
+# Stream live logs from stdin (opens immediately without waiting for EOF)
+tail -f /path/to/app.jsonl | jsonl-lens
+cat /path/to/app.jsonl | jsonl-lens -
+
+# Launch with built-in sample logs
+jsonl-lens
+jsonl-lens --sample
+```
+
+If reading from `stdin` fails, the error is shown in the UI rather than falling back to sample logs.
+
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `Down` / `Up` | Move selection down / up |
+| `g` / `Shift+G` | Jump to first / last row |
+| `1` – `6` | Toggle `ERROR` / `WARN` / `INFO` / `DEBUG` / `TRACE` / `OTHER` |
+| `7` | Toggle `INVALID JSON` only |
+| `Alt+Click` (level pill) | Solo that log level (click again to restore all) |
+| `/` | Focus search input (`Esc`/`Enter` to exit, `Cmd/Ctrl+V` paste, `Cmd/Ctrl+A` select all, `Ctrl+U` / `Cmd+Backspace` clear) |
+| `0` | Reset all filters |
+| `c` / `Shift+C` | Copy formatted JSON / copy verbatim raw JSONL line |
+| `e` / `Shift+E` | Export filtered lines to `.jsonl` / copy filtered lines to clipboard |
+| `f` | Toggle live `Follow` mode (file tailing / stream auto-scroll) |
+| `r` | Reload file |
 
 ## Architecture (Clean Architecture)
 
@@ -22,29 +88,12 @@ Dependencies strictly point inward (`presentation` / `infra` → `usecase` → `
 
 ```text
 src/
-├── domain/        # Pure entities, value objects, and JSONL parser (no I/O, no GPUI)
-├── usecase/       # LogSource outbound port trait and UI-independent LogSession state machine
-├── infra/         # LogSource adapters: FileLogSource, StdinLogSource, SampleLogSource
-├── presentation/  # GPUI view, RenderOnce components, theme, and keybindings
-└── main.rs        # Composition root (CLI / stdin detection and dependency injection)
+├── domain/        # Pure entities, value objects, query parser, and JSONL parser (no I/O, no GPUI)
+├── usecase/       # LogSource / LogExporter outbound ports and UI-independent LogSession state machine
+├── infra/         # Adapters: FileLogSource, StreamingStdinSource, StdinLogSource, SampleLogSource, FileLogExporter
+├── presentation/  # GPUI view, SearchInputBuffer (IME), RenderOnce components, theme, and keybindings
+└── main.rs        # Composition root (CLI parsing, stdin detection, and dependency injection)
 ```
-
-## Usage
-
-```bash
-# Launch with built-in sample logs (interactive terminal with no args, or explicit --sample)
-cargo run
-cargo run -- --sample
-
-# Inspect a local .jsonl / .ndjson file
-cargo run -- /path/to/app.jsonl
-
-# Pipe logs from stdin (explicit "-" also reads stdin)
-cat /path/to/app.jsonl | cargo run
-cat /path/to/app.jsonl | cargo run -- -
-```
-
-If reading from `stdin` fails, the error is shown in the UI rather than falling back to sample logs.
 
 ## Testing
 
