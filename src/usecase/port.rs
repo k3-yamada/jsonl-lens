@@ -9,6 +9,9 @@ pub enum LogUpdate {
     Replace(Vec<LogEntry>),
     /// Append newly arrived entries incrementally.
     Append(Vec<LogEntry>),
+    /// Replace the provisional last entry (an incomplete trailing line without `\n`)
+    /// and append any subsequent entries that arrived together.
+    ReplaceLastAndAppend(Vec<LogEntry>),
     /// Surface an I/O error in the UI without falling back to sample data.
     Error(String),
 }
