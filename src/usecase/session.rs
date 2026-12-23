@@ -1,4 +1,4 @@
-use crate::domain::query::ParsedQuery;
+use crate::domain::query::{ParsedQuery, format_field_filter_token};
 use crate::domain::{LevelCounts, LogEntry, LogFilter};
 
 /// Application-layer state machine managing loaded log entries, active filters,
@@ -11,7 +11,8 @@ pub struct LogSession {
     filter: LogFilter,
     parsed_query: ParsedQuery,
     /// Selection anchored to the underlying `entries` index so filter changes
-    /// keep the same log entry selected whenever it remains visible.
+    /// keep the same log entry selected whenever it remains visible (including
+    /// across transient 0-match queries while typing).
     selected_entry_idx: Option<usize>,
     /// Cached position of `selected_entry_idx` inside `filtered_indices`.
     selected_pos: Option<usize>,
@@ -31,7 +32,10 @@ impl LogSession {
     /// Replace all loaded entries (e.g. on initial load or reload), preserving
     /// selection by `line_number` when the previously selected line still exists.
     pub fn replace_entries(&mut self, entries: Vec<LogEntry>) {
-        let prev_line_number = self.selected_entry().map(|e| e.line_number);
+        let prev_line_number = self
+            .selected_entry_idx
+            .and_then(|idx| self.entries.get(idx))
+            .map(|e| e.line_number);
         self.counts = LevelCounts::from_entries(&entries);
         self.entries = entries;
         self.selected_entry_idx = prev_line_number.and_then(|line_no| {
@@ -79,8 +83,8 @@ impl LogSession {
     }
 
     pub fn selected_entry(&self) -> Option<&LogEntry> {
-        self.selected_entry_idx
-            .and_then(|idx| self.entries.get(idx))
+        self.selected_pos
+            .and_then(|pos| self.entry_at_filtered_pos(pos))
     }
 
     pub fn select_pos(&mut self, pos: usize) -> Option<usize> {
@@ -167,6 +171,24 @@ impl LogSession {
         self.rebuild_filtered();
     }
 
+    /// Append a positive `key:value` click-filter token unless an equivalent
+    /// non-negated field filter is already present in the parsed query.
+    /// Returns `Some(token)` when appended, or `None` when skipped as duplicate.
+    pub fn append_field_filter(&mut self, key: &str, value: &str) -> Option<String> {
+        if self.parsed_query.contains_positive_field_filter(key, value) {
+            return None;
+        }
+        let token = format_field_filter_token(key, value);
+        let existing = self.filter.query.trim();
+        let next = if existing.is_empty() {
+            token.clone()
+        } else {
+            format!("{existing} {token}")
+        };
+        self.set_query(next);
+        Some(token)
+    }
+
     fn rebuild_filtered(&mut self) {
         self.filtered_indices = self
             .entries
@@ -180,8 +202,9 @@ impl LogSession {
             .collect();
 
         if self.filtered_indices.is_empty() {
+            // Keep `selected_entry_idx` intact so clearing or editing a transient
+            // 0-match query restores the previously selected entry.
             self.selected_pos = None;
-            self.selected_entry_idx = None;
             return;
         }
 
@@ -297,5 +320,86 @@ malformed raw stderr line"#
             session.selected_entry().map(|e| e.message.as_str()),
             Some("C")
         );
+    }
+
+    #[test]
+    fn typing_field_query_char_by_char_and_transient_zero_matches_preserve_selection() {
+        let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
+        // Select "B" (index 1, service:checkout)
+        session.select_pos(1);
+        assert_eq!(
+            session.selected_entry().map(|e| e.message.as_str()),
+            Some("B")
+        );
+
+        for ch in "service:checkout".chars() {
+            let mut s = [0u8; 4];
+            session.push_query_str(ch.encode_utf8(&mut s));
+            assert!(
+                session.filtered_len() > 0,
+                "query `{}` should never transiently drop to 0 rows",
+                session.filter().query
+            );
+            assert_eq!(
+                session.selected_entry().map(|e| e.message.as_str()),
+                Some("B"),
+                "selection should remain on B while typing `{}`",
+                session.filter().query
+            );
+        }
+
+        // Transient 0-match query returns None from selected_entry,
+        // then clearing/editing restores the previously selected entry.
+        session.set_query("zzz");
+        assert_eq!(session.filtered_len(), 0);
+        assert_eq!(session.selected_entry(), None);
+
+        session.reset_filters();
+        assert_eq!(
+            session.selected_entry().map(|e| e.message.as_str()),
+            Some("B")
+        );
+        assert_eq!(session.selected_pos(), Some(1));
+    }
+
+    #[test]
+    fn append_field_filter_deduplicates_using_parsed_tokens() {
+        let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
+
+        session.set_query("status:504");
+        assert_eq!(
+            session.append_field_filter("status", "50"),
+            Some("status:50".to_string())
+        );
+        assert_eq!(session.filter().query, "status:504 status:50");
+        assert_eq!(session.append_field_filter("status", "504"), None);
+
+        session.set_query("-region:ap");
+        assert_eq!(
+            session.append_field_filter("region", "ap"),
+            Some("region:ap".to_string())
+        );
+        assert_eq!(session.filter().query, "-region:ap region:ap");
+
+        session.set_query("order_id:12");
+        assert_eq!(
+            session.append_field_filter("id", "12"),
+            Some("id:12".to_string())
+        );
+        assert_eq!(session.filter().query, "order_id:12 id:12");
+
+        // Quoted value and quoted key deduplication
+        session.set_query("");
+        assert_eq!(
+            session.append_field_filter("reason", "out of stock"),
+            Some(r#"reason:"out of stock""#.to_string())
+        );
+        assert_eq!(session.append_field_filter("reason", "out of stock"), None);
+
+        assert_eq!(
+            session.append_field_filter("k8s:app", "web"),
+            Some(r#""k8s:app":web"#.to_string())
+        );
+        assert_eq!(session.append_field_filter("k8s:app", "web"), None);
     }
 }

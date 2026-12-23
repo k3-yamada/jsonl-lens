@@ -41,95 +41,151 @@ impl ParsedQuery {
             if token.negated { !matched } else { matched }
         })
     }
+
+    /// Check whether a non-negated field filter matching the exact key and value
+    /// is already present in this parsed query.
+    pub fn contains_positive_field_filter(&self, key: &str, value: &str) -> bool {
+        let target_key = key.to_ascii_lowercase();
+        let target_value = value.to_ascii_lowercase();
+        self.tokens.iter().any(|token| {
+            !token.negated
+                && matches!(
+                    &token.matcher,
+                    QueryMatcher::Field { key: k, value: v }
+                        if k == &target_key && v == &target_value
+                )
+        })
+    }
 }
 
-/// Format a `key:value` click-filter token, quoting and escaping `value`
-/// whenever it is empty or contains whitespace, quotes, or backslashes.
+/// Format a `key:value` click-filter token, quoting and escaping `key` and/or
+/// `value` when needed so `ParsedQuery::parse` round-trips cleanly.
 pub fn format_field_filter_token(key: &str, value: &str) -> String {
-    let needs_quotes = value.is_empty()
+    let key_needs_quotes = key.is_empty()
+        || key.starts_with('-')
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\\'));
+    let formatted_key = if key_needs_quotes {
+        quote_escaped(key)
+    } else {
+        key.to_string()
+    };
+
+    let value_needs_quotes = value.is_empty()
         || value
             .chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '\\');
-    if needs_quotes {
-        let mut escaped = String::with_capacity(value.len() + 2);
-        escaped.push('"');
-        for ch in value.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                other => escaped.push(other),
-            }
-        }
-        escaped.push('"');
-        format!("{key}:{escaped}")
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\'));
+    let formatted_value = if value_needs_quotes {
+        quote_escaped(value)
     } else {
-        format!("{key}:{value}")
+        value.to_string()
+    };
+
+    format!("{formatted_key}:{formatted_value}")
+}
+
+fn quote_escaped(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len() + 2);
+    escaped.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            other => escaped.push(other),
+        }
     }
+    escaped.push('"');
+    escaped
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceAtom {
+    Char(char, bool),
+    EmptyQuote,
 }
 
 #[derive(Debug)]
 struct RawPiece {
-    /// Raw characters before unquoting, along with whether each character was inside quotes.
-    chars: Vec<(char, bool)>,
+    /// Raw atoms before unquoting, tracking whether each character was inside quotes.
+    atoms: Vec<PieceAtom>,
 }
 
 fn tokenize_query(input: &str) -> Vec<RawPiece> {
     let mut pieces = Vec::new();
-    let mut current: Vec<(char, bool)> = Vec::new();
+    let mut current: Vec<PieceAtom> = Vec::new();
     let mut in_quotes = false;
+    let mut saw_char_in_quote = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if in_quotes {
             match ch {
                 '\\' => {
+                    saw_char_in_quote = true;
                     if let Some(next) = chars.next() {
-                        current.push((next, true));
+                        current.push(PieceAtom::Char(next, true));
                     } else {
-                        current.push(('\\', true));
+                        current.push(PieceAtom::Char('\\', true));
                     }
                 }
                 '"' => {
+                    if !saw_char_in_quote {
+                        current.push(PieceAtom::EmptyQuote);
+                    }
                     in_quotes = false;
+                    saw_char_in_quote = false;
                 }
                 other => {
-                    current.push((other, true));
+                    saw_char_in_quote = true;
+                    current.push(PieceAtom::Char(other, true));
                 }
             }
         } else {
             match ch {
                 '"' => {
                     in_quotes = true;
+                    saw_char_in_quote = false;
                 }
                 c if c.is_whitespace() => {
                     if !current.is_empty() {
                         pieces.push(RawPiece {
-                            chars: std::mem::take(&mut current),
+                            atoms: std::mem::take(&mut current),
                         });
                     }
                 }
                 other => {
-                    current.push((other, false));
+                    current.push(PieceAtom::Char(other, false));
                 }
             }
         }
     }
 
     if !current.is_empty() {
-        pieces.push(RawPiece { chars: current });
+        pieces.push(RawPiece { atoms: current });
     }
 
     pieces
 }
 
+fn extract_chars(slice: &[PieceAtom]) -> String {
+    slice
+        .iter()
+        .filter_map(|atom| match *atom {
+            PieceAtom::Char(c, _) => Some(c),
+            PieceAtom::EmptyQuote => None,
+        })
+        .collect()
+}
+
 fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
-    let mut slice = piece.chars.as_slice();
+    let mut slice = piece.atoms.as_slice();
     if slice.is_empty() {
         return None;
     }
 
     // Leading unquoted `-` negates the token if followed by non-empty content.
-    let negated = if slice.len() > 1 && slice[0] == ('-', false) {
+    let negated = if slice.len() > 1 && matches!(slice[0], PieceAtom::Char('-', false)) {
         slice = &slice[1..];
         true
     } else {
@@ -139,30 +195,32 @@ fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
     // Find the earliest unquoted `:` or `=`.
     let sep_idx = slice
         .iter()
-        .position(|&(ch, quoted)| !quoted && (ch == ':' || ch == '='));
+        .position(|atom| matches!(atom, PieceAtom::Char(':' | '=', false)));
 
     if let Some(idx) = sep_idx
         && idx > 0
     {
-        let key: String = slice[..idx].iter().map(|(c, _)| *c).collect();
-        let value: String = slice[idx + 1..].iter().map(|(c, _)| *c).collect();
-        let key_lower = key.to_ascii_lowercase();
-        let value_lower = value.to_ascii_lowercase();
+        let key = extract_chars(&slice[..idx]);
+        let value = extract_chars(&slice[idx + 1..]);
+        let has_explicit_empty_value = slice[idx + 1..]
+            .iter()
+            .any(|atom| matches!(atom, PieceAtom::EmptyQuote));
 
-        // Distinguish `key:""` (quoted empty value) from bare trailing `foo:`
-        let had_quoted_value = slice[idx + 1..].iter().any(|(_, q)| *q);
-        if !value_lower.is_empty() || had_quoted_value || idx + 1 == slice.len() {
-            return Some(QueryToken {
-                negated,
-                matcher: QueryMatcher::Field {
-                    key: key_lower,
-                    value: value_lower,
-                },
-            });
+        // Ignore incomplete bare `key:`, `key=`, `-key:`, or `key:"` while typing.
+        if value.is_empty() && !has_explicit_empty_value {
+            return None;
         }
+
+        return Some(QueryToken {
+            negated,
+            matcher: QueryMatcher::Field {
+                key: key.to_ascii_lowercase(),
+                value: value.to_ascii_lowercase(),
+            },
+        });
     }
 
-    let full: String = slice.iter().map(|(c, _)| *c).collect();
+    let full = extract_chars(slice);
     if full.is_empty() {
         return None;
     }
@@ -210,5 +268,75 @@ mod tests {
         let full_phrase = ParsedQuery::parse(r#""out of stock""#);
         assert!(full_phrase.matches(&hit));
         assert!(!full_phrase.matches(&unrelated));
+    }
+
+    #[test]
+    fn quotes_keys_with_special_characters_and_round_trips() {
+        let entry = parse_line(
+            1,
+            r#"{"k8s:app":"web","user name":"alice","-flag":"on","a=b":"val"}"#,
+        );
+
+        for (key, val) in [
+            ("k8s:app", "web"),
+            ("user name", "alice"),
+            ("a=b", "val"),
+            ("-flag", "on"),
+        ] {
+            let token = format_field_filter_token(key, val);
+            let parsed = ParsedQuery::parse(&token);
+            assert!(
+                parsed.matches(&entry),
+                "expected token `{token}` to match entry"
+            );
+            assert!(parsed.contains_positive_field_filter(key, val));
+        }
+
+        assert_eq!(
+            format_field_filter_token("k8s:app", "web"),
+            r#""k8s:app":web"#
+        );
+        assert_eq!(
+            format_field_filter_token("user name", "alice"),
+            r#""user name":alice"#
+        );
+        assert_eq!(format_field_filter_token("a=b", "val"), r#""a=b":val"#);
+        assert_eq!(format_field_filter_token("-flag", "on"), r#""-flag":on"#);
+    }
+
+    #[test]
+    fn ignores_incomplete_field_queries_and_matches_explicit_empty_quotes() {
+        for raw in ["service:", "service=", "-service:", r#"service:""#] {
+            assert!(
+                ParsedQuery::parse(raw).is_empty(),
+                "expected `{raw}` to be ignored as incomplete"
+            );
+        }
+
+        let empty_entry = parse_line(1, r#"{"level":"INFO","empty":"","msg":"ok"}"#);
+        let nonempty_entry = parse_line(2, r#"{"level":"INFO","empty":"x","msg":"ok"}"#);
+
+        let token = format_field_filter_token("empty", "");
+        assert_eq!(token, r#"empty:"""#);
+        let q = ParsedQuery::parse(&token);
+        assert!(!q.is_empty());
+        assert!(q.matches(&empty_entry));
+        assert!(!q.matches(&nonempty_entry));
+    }
+
+    #[test]
+    fn contains_positive_field_filter_compares_parsed_tokens() {
+        assert!(!ParsedQuery::parse("status:504").contains_positive_field_filter("status", "50"));
+        assert!(!ParsedQuery::parse("-region:ap").contains_positive_field_filter("region", "ap"));
+        assert!(!ParsedQuery::parse("order_id:12").contains_positive_field_filter("id", "12"));
+
+        assert!(ParsedQuery::parse("status=504").contains_positive_field_filter("status", "504"));
+        assert!(
+            ParsedQuery::parse(r#"reason:"out of stock""#)
+                .contains_positive_field_filter("reason", "out of stock")
+        );
+        assert!(
+            ParsedQuery::parse(r#""k8s:app":web"#).contains_positive_field_filter("k8s:app", "web")
+        );
     }
 }

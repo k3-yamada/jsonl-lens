@@ -108,15 +108,40 @@ fn parse_object_entry(
 
     let target = take_first_string(
         &flattened,
-        &["target", "service", "logger", "module", "component", "name"],
+        &[
+            "target",
+            "service",
+            "service.name",
+            "logger",
+            "module",
+            "component",
+            "name",
+        ],
         &mut consumed_keys,
-    );
+    )
+    .or_else(|| map.get("service").map(format_compact_value));
 
     let message = take_first_string(
         &flattened,
-        &["message", "msg", "fields.message", "event", "error", "err"],
+        &[
+            "message",
+            "msg",
+            "fields.message",
+            "event",
+            "error",
+            "error.message",
+            "error.msg",
+            "err",
+            "err.message",
+            "err.msg",
+        ],
         &mut consumed_keys,
     )
+    .or_else(|| {
+        map.get("error")
+            .or_else(|| map.get("err"))
+            .map(format_compact_value)
+    })
     .unwrap_or_else(|| trimmed.to_string());
 
     // Build searchable_fields from ALL flattened original keys + tracing `fields.*` unprefixed aliases.
@@ -333,5 +358,46 @@ mod tests {
         assert!(entries[1].has_invalid_utf8);
         assert_eq!(entries[2].message, "third");
         assert!(!entries[2].has_invalid_utf8);
+    }
+
+    #[test]
+    fn extracts_nested_error_and_service_and_matches_parent_key_prefixes() {
+        let error_obj = parse_line(
+            1,
+            r#"{"level":"error","error":{"message":"boom","code":"E1"}}"#,
+        );
+        assert_eq!(error_obj.message, "boom");
+        assert!(
+            error_obj
+                .fields
+                .iter()
+                .any(|(k, v)| k == "error.code" && v == "E1")
+        );
+        assert!(error_obj.matches_query("error:boom"));
+        assert!(error_obj.matches_query("error:E1"));
+        assert!(error_obj.matches_query("error.code:E1"));
+
+        let service_obj = parse_line(
+            2,
+            r#"{"level":"info","service":{"name":"api"},"message":"x"}"#,
+        );
+        assert_eq!(service_obj.target.as_deref(), Some("api"));
+        assert!(service_obj.matches_query("service:api"));
+        assert!(service_obj.matches_query("target:api"));
+
+        let err_obj = parse_line(3, r#"{"level":"error","err":{"code":"E1"},"msg":"m"}"#);
+        assert!(err_obj.matches_query("err:E1"));
+
+        let error_no_msg = parse_line(4, r#"{"level":"error","error":{"code":"E1"}}"#);
+        assert_eq!(error_no_msg.message, r#"{"code":"E1"}"#);
+        assert!(
+            error_no_msg
+                .fields
+                .iter()
+                .any(|(k, v)| k == "error.code" && v == "E1")
+        );
+
+        let no_dot_boundary = parse_line(5, r#"{"level":"info","error_code":"E1"}"#);
+        assert!(!no_dot_boundary.matches_query("error:E1"));
     }
 }

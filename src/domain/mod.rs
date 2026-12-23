@@ -83,9 +83,13 @@ impl LogEntry {
     }
 
     pub(crate) fn matches_field_query(&self, key: &str, val: &str) -> bool {
-        // 1. Match against original JSON keys (including flattened nested keys and tracing aliases) first.
+        // 1. Match against original JSON keys (including flattened nested keys, parent prefixes, and tracing aliases) first.
         if self.searchable_fields.iter().any(|(k, v)| {
-            k == key && (val.is_empty() && v.is_empty() || !val.is_empty() && v.contains(val))
+            let key_matches = k == key
+                || (!key.is_empty()
+                    && k.starts_with(key)
+                    && k.as_bytes().get(key.len()) == Some(&b'.'));
+            key_matches && (val.is_empty() && v.is_empty() || !val.is_empty() && v.contains(val))
         }) {
             return true;
         }

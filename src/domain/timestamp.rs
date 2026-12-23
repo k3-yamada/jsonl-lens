@@ -3,7 +3,8 @@
 ///
 /// Preserves the log's own wall-clock time for ISO 8601 strings (both `T` and space
 /// separated) and converts numeric epoch seconds/milliseconds/microseconds/nanoseconds
-/// into UTC `HH:MM:SS` or `HH:MM:SS.mmm`.
+/// (including decimal epoch seconds such as `zap`'s default format) into UTC
+/// `HH:MM:SS` or `HH:MM:SS.mmm`.
 pub fn format_short_timestamp(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -60,6 +61,29 @@ fn extract_iso8601_time(s: &str) -> Option<String> {
 }
 
 fn extract_epoch_time(s: &str) -> Option<String> {
+    if let Some((int_part, frac_part)) = s.split_once('.') {
+        if int_part.is_empty()
+            || frac_part.is_empty()
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        return match int_part.len() {
+            9..=10 => {
+                let secs: u128 = int_part.parse().ok()?;
+                let digits: String = frac_part.chars().take(3).collect();
+                let millis: u32 = format!("{digits:0<3}").parse().ok()?;
+                Some(format_utc_hms(secs, Some(millis)))
+            }
+            11..=13 => {
+                let val: u128 = int_part.parse().ok()?;
+                Some(format_utc_hms(val / 1_000, Some((val % 1_000) as u32)))
+            }
+            _ => None,
+        };
+    }
+
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -79,14 +103,18 @@ fn extract_epoch_time(s: &str) -> Option<String> {
         _ => return None,
     };
 
+    Some(format_utc_hms(secs, millis))
+}
+
+fn format_utc_hms(secs: u128, millis: Option<u32>) -> String {
     let secs_of_day = (secs % 86_400) as u32;
     let h = secs_of_day / 3600;
     let m = (secs_of_day % 3600) / 60;
     let sec = secs_of_day % 60;
 
     match millis {
-        Some(ms) => Some(format!("{h:02}:{m:02}:{sec:02}.{ms:03}")),
-        None => Some(format!("{h:02}:{m:02}:{sec:02}")),
+        Some(ms) => format!("{h:02}:{m:02}:{sec:02}.{ms:03}"),
+        None => format!("{h:02}:{m:02}:{sec:02}"),
     }
 }
 
@@ -122,6 +150,15 @@ mod tests {
 
         // Epoch seconds
         assert_eq!(format_short_timestamp("1766376070"), "04:01:10");
+
+        // Zap decimal epoch seconds
+        assert_eq!(format_short_timestamp("1766376070.102"), "04:01:10.102");
+        assert_eq!(format_short_timestamp("1766376070.5"), "04:01:10.500");
+        assert_eq!(format_short_timestamp("1766376070.102999"), "04:01:10.102");
+
+        // Non-epoch decimals stay truncated/raw rather than misparsed
+        assert_eq!(format_short_timestamp("123.45"), "123.45");
+        assert_eq!(format_short_timestamp("1.2.3"), "1.2.3");
 
         // ISO 8601 with timezone offset keeps log-recorded wall time
         assert_eq!(

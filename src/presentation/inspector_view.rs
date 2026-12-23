@@ -6,7 +6,6 @@ use gpui::{
     prelude::*, px, rgb, uniform_list,
 };
 
-use crate::domain::query::format_field_filter_token;
 use crate::domain::timestamp::format_short_timestamp;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
@@ -140,18 +139,12 @@ impl LogInspectorView {
     }
 
     pub fn append_field_filter(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        let token = format_field_filter_token(key, value);
-        let existing = self.session.filter().query.trim();
-        let next = if existing.is_empty() {
-            token.clone()
-        } else if existing.contains(&token) {
-            existing.to_string()
+        if let Some(token) = self.session.append_field_filter(key, value) {
+            self.sync_scroll();
+            self.status_message = format!("Added filter `{token}`").into();
         } else {
-            format!("{existing} {token}")
-        };
-        self.session.set_query(next);
-        self.sync_scroll();
-        self.status_message = format!("Added filter `{token}`").into();
+            self.status_message = format!("Filter `{key}:{value}` is already active").into();
+        }
         cx.notify();
     }
 
@@ -1057,19 +1050,12 @@ mod tests {
         cx.simulate_keystrokes("/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
 
-        // Type characters that overlap with shortcuts: c, g, j, k, r, 0-5, /
-        cx.simulate_input("service:checkout status:504");
-        assert_eq!(
-            view.read_with(&cx, |v, _| v.query().to_string()),
-            "service:checkout status:504"
-        );
-
-        // Typing `/` inside search does NOT close search mode
-        cx.simulate_input(" a/b");
+        // Type ALL characters that overlap with shortcuts: c, g, G, j, k, r, 0-5, /
+        cx.simulate_input("cgGjkr012345/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
         assert_eq!(
             view.read_with(&cx, |v, _| v.query().to_string()),
-            "service:checkout status:504 a/b"
+            "cgGjkr012345/"
         );
 
         // Exit search mode via Escape, then verify shortcuts work again (`0` resets filters, `j` moves down)
@@ -1085,6 +1071,54 @@ mod tests {
             view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
             Some(2)
         );
+    }
+
+    #[gpui::test]
+    async fn typing_service_checkout_char_by_char_keeps_line_12_selected(cx: &mut TestAppContext) {
+        cx.update(register_keybindings);
+
+        let source: Arc<dyn LogSource> = Arc::new(SampleLogSource);
+        let window = cx
+            .update(|cx| {
+                let source = Arc::clone(&source);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view = cx.new(|cx| LogInspectorView::new(source, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = window.root(&mut cx).unwrap();
+
+        // Jump to last entry (line #12, service:checkout)
+        cx.simulate_keystrokes("shift-g");
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(12)
+        );
+
+        // Enter search mode and type `service:checkout` one character at a time
+        cx.simulate_keystrokes("/");
+        for ch in "service:checkout".chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            cx.simulate_input(s);
+            assert_eq!(
+                view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+                Some(12),
+                "line #12 should stay selected while typing `{}`",
+                view.read_with(&cx, |v, _| v.query().to_string())
+            );
+        }
+
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "service:checkout"
+        );
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 2);
     }
 
     #[gpui::test]

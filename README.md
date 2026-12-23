@@ -12,7 +12,7 @@ Modern backend services (`tracing`, `pino`, `zap`, `slog`), containers, and AI c
 - **Multiple input sources**: local file path, piped `stdin` (`docker logs app | jsonl-lens`), or built-in sample logs
 - **Automatic schema normalization** across common timestamp, level (including `pino` numeric levels `10`–`50`), service/target, and message fields
 - **Malformed JSON isolation** so raw `stderr` lines aren't lost and can be filtered with one key (`5`)
-- **Structured & negation search** supporting multi-term AND queries, `key:value` / `key=value`, and `-exclude` syntax (e.g. `service:checkout -level:info`), plus click-to-filter on structured fields in the detail pane
+- **Structured & negation search** supporting multi-term AND queries, `key:value` / `key=value` (e.g. `url=http://x/y`), double-quoted/escaped values and keys (`reason:"out of stock"`, `"k8s:app":web`, `"order created"`), and `-exclude` syntax (e.g. `service:checkout -reason:"out of stock"`), plus click-to-filter on structured fields in the detail pane
 - **Keyboard-first workflow** (`j`/`k` navigation, `g`/`G` top/bottom, `1`–`5` filter toggles, `/` search, `0` reset, `c` copy formatted JSON, `r` reload)
 
 ## Architecture (Clean Architecture)
@@ -31,15 +31,19 @@ src/
 ## Usage
 
 ```bash
-# Launch with built-in sample logs
+# Launch with built-in sample logs (interactive terminal with no args, or explicit --sample)
 cargo run
+cargo run -- --sample
 
 # Inspect a local .jsonl / .ndjson file
 cargo run -- /path/to/app.jsonl
 
-# Pipe logs from stdin
+# Pipe logs from stdin (explicit "-" also reads stdin)
 cat /path/to/app.jsonl | cargo run
+cat /path/to/app.jsonl | cargo run -- -
 ```
+
+If reading from `stdin` fails, the error is shown in the UI rather than falling back to sample logs.
 
 ## Testing
 
