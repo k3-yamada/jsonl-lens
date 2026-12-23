@@ -9,6 +9,7 @@ use crate::usecase::port::{LogSource, LogUpdate};
 
 const STREAM_BATCH_SIZE: usize = 200;
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const STREAM_READER_CAPACITY: usize = 64 * 1024;
 
 /// Snapshot of piped stdin bytes (or captured read error) used primarily for
 /// deterministic unit tests and one-shot buffers.
@@ -70,7 +71,7 @@ impl StreamingStdinSource {
     pub fn from_reader<R: Read + Send + 'static>(reader: R) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf_reader = BufReader::new(reader);
+            let mut buf_reader = BufReader::with_capacity(STREAM_READER_CAPACITY, reader);
             let mut line_buf = Vec::new();
             let mut batch: Vec<LogEntry> = Vec::new();
             let mut next_line: usize = 1;
@@ -91,10 +92,16 @@ impl StreamingStdinSource {
                         next_line = updated_next;
                         batch.extend(parsed);
 
-                        // Flush immediately on the first batch or when batch size/interval threshold hits.
+                        // Flush when:
+                        // 1. Batch reached STREAM_BATCH_SIZE (keeps bulk streams batched),
+                        // 2. STREAM_FLUSH_INTERVAL elapsed,
+                        // 3. First line arrived (immediate visual feedback), or
+                        // 4. `buf_reader.buffer()` is empty, meaning the next `read_until`
+                        //    may block waiting for future input (prevents stalling tail lines).
                         if batch.len() >= STREAM_BATCH_SIZE
                             || last_flush.elapsed() >= STREAM_FLUSH_INTERVAL
                             || next_line <= 2
+                            || buf_reader.buffer().is_empty()
                         {
                             if !batch.is_empty()
                                 && tx
@@ -143,10 +150,53 @@ impl LogSource for StreamingStdinSource {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::io::{self, Cursor, Read};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::StreamingStdinSource;
     use crate::usecase::port::{LogSource, LogUpdate};
+
+    /// Test reader that yields chunks sent through a channel and blocks when idle
+    /// (simulating `tail -f` / live service output without closing EOF).
+    struct ChannelReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        current: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelReader {
+        fn new() -> (mpsc::Sender<Vec<u8>>, Self) {
+            let (tx, rx) = mpsc::channel();
+            (
+                tx,
+                Self {
+                    rx,
+                    current: Vec::new(),
+                    pos: 0,
+                },
+            )
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.current.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.current = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let remaining = &self.current[self.pos..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
 
     #[test]
     fn streaming_stdin_source_emits_parsed_batches() {
@@ -167,5 +217,64 @@ mod tests {
         assert_eq!(collected[0].message.as_ref(), "one");
         assert_eq!(collected[1].line_number, 2);
         assert_eq!(collected[1].message.as_ref(), "two");
+    }
+
+    #[test]
+    fn streaming_stdin_flushes_burst_without_waiting_for_next_input() {
+        let (writer_tx, reader) = ChannelReader::new();
+        let source = StreamingStdinSource::from_reader(reader);
+        let rx = source.start_stream().expect("receiver should be available");
+
+        // Write 6 lines in one burst and keep writer_tx alive (no EOF, no 7th line).
+        let mut burst = String::new();
+        for i in 1..=6 {
+            burst.push_str(&format!(r#"{{"level":"ERROR","msg":"burst {i}"}}"#));
+            burst.push('\n');
+        }
+        writer_tx.send(burst.into_bytes()).unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 6 {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(LogUpdate::Append(entries)) => received.extend(entries),
+                Ok(other) => panic!("unexpected update: {other:?}"),
+                Err(err) => panic!(
+                    "timed out waiting for trailing burst lines (got {} of 6): {err}",
+                    received.len()
+                ),
+            }
+        }
+        assert_eq!(received.len(), 6);
+        assert_eq!(received[5].line_number, 6);
+        assert_eq!(received[5].message.as_ref(), "burst 6");
+
+        // Explicitly drop writer_tx only after all 6 lines were already received.
+        drop(writer_tx);
+    }
+
+    #[test]
+    fn streaming_stdin_batches_bulk_input_without_one_by_one_sends() {
+        let mut bulk = String::new();
+        for i in 1..=500 {
+            bulk.push_str(&format!(r#"{{"level":"INFO","msg":"line {i}"}}"#));
+            bulk.push('\n');
+        }
+        let source = StreamingStdinSource::from_reader(Cursor::new(bulk.into_bytes()));
+        let rx = source.start_stream().expect("receiver should be available");
+
+        let mut batch_count = 0usize;
+        let mut total_lines = 0usize;
+        while let Ok(update) = rx.recv() {
+            if let LogUpdate::Append(entries) = update {
+                batch_count += 1;
+                total_lines += entries.len();
+            }
+        }
+        assert_eq!(total_lines, 500);
+        // Must stay batched (1st line flush + ~3 batches of 200), never 500 single-line sends.
+        assert!(
+            batch_count <= 10,
+            "expected batched sends, got {batch_count} batches for 500 lines"
+        );
     }
 }

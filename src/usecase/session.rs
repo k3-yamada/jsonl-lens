@@ -95,6 +95,25 @@ impl ChunkedEntries {
         self.len += 1;
     }
 
+    /// Pop the last entry from the tail while updating `counts` in O(1).
+    pub fn pop_back(&mut self, counts: &mut LevelCounts) -> Option<LogEntry> {
+        if self.len == 0 {
+            return None;
+        }
+        let last_chunk = self.chunks.back_mut()?;
+        let entry = Arc::make_mut(last_chunk).pop()?;
+        counts.remove_entry(&entry);
+        self.len -= 1;
+        if self.chunks.back().is_some_and(|c| c.is_empty()) {
+            self.chunks.pop_back();
+        }
+        if self.len == 0 {
+            self.chunks.clear();
+            self.front_skip = 0;
+        }
+        Some(entry)
+    }
+
     /// Drop `count` oldest entries from the front while updating `counts` in O(count).
     pub fn pop_front_n(&mut self, count: usize, counts: &mut LevelCounts) -> usize {
         let to_drop = count.min(self.len);
@@ -316,6 +335,46 @@ impl LogSession {
     /// Append newly arrived entries incrementally without rescanning existing rows.
     pub fn append_entries(&mut self, new_entries: Vec<LogEntry>, auto_follow: bool) -> bool {
         self.append_entries_with_search_state(new_entries, auto_follow, false)
+    }
+
+    /// Replace the provisional trailing entry (e.g. an incomplete line without `\n`)
+    /// and append any following entries that arrived with it.
+    pub fn replace_last_and_append_with_search_state(
+        &mut self,
+        new_entries: Vec<LogEntry>,
+        auto_follow: bool,
+        defer_filter_update: bool,
+    ) -> bool {
+        let was_at_end = self.is_at_end();
+        if !self.entries.is_empty() {
+            let last_id = self.base_index + self.entries.len() - 1;
+            self.entries.pop_back(&mut self.counts);
+            if self.filtered_indices.back() == Some(&last_id) {
+                self.filtered_indices.pop_back();
+            }
+            if self.selected_entry_id == Some(last_id) {
+                if self.filtered_indices.is_empty() {
+                    self.selected_pos = None;
+                    self.selected_entry_id = None;
+                } else {
+                    let last = self.filtered_indices.len() - 1;
+                    self.selected_pos = Some(last);
+                    self.selected_entry_id = Some(self.filtered_indices[last]);
+                }
+            }
+            self.generation = self.generation.wrapping_add(1);
+        }
+
+        let followed =
+            self.append_entries_with_search_state(new_entries, auto_follow, defer_filter_update);
+        if !defer_filter_update && auto_follow && was_at_end && !self.filtered_indices.is_empty() {
+            let last = self.filtered_indices.len() - 1;
+            self.selected_pos = Some(last);
+            self.selected_entry_id = Some(self.filtered_indices[last]);
+            true
+        } else {
+            followed
+        }
     }
 
     /// Append newly arrived entries incrementally. When `defer_filter_update` is true

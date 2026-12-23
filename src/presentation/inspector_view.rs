@@ -232,7 +232,8 @@ impl LogInspectorView {
                     self.session.select_last();
                 }
                 self.sync_scroll();
-                self.status_message = format!("Reloaded {total} lines from {label}").into();
+                self.status_message =
+                    format!("File rotated/reloaded ({total} lines from {label})").into();
             }
             LogUpdate::Append(entries) => {
                 self.load_error = None;
@@ -250,6 +251,19 @@ impl LogInspectorView {
                 } else {
                     format!("Following {label} ({total} lines)").into()
                 };
+            }
+            LogUpdate::ReplaceLastAndAppend(entries) => {
+                self.load_error = None;
+                let auto_followed = self.session.replace_last_and_append_with_search_state(
+                    entries,
+                    self.follow_mode,
+                    self.searching,
+                );
+                if auto_followed {
+                    self.sync_scroll();
+                }
+                let total = self.session.total_len();
+                self.status_message = format!("Following {label} ({total} lines)").into();
             }
             LogUpdate::Error(err) => {
                 let err_msg: SharedString = err.into();
