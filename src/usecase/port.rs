@@ -9,3 +9,9 @@ pub trait LogSource: Send + Sync + 'static {
     /// Load and parse log entries from the underlying source.
     fn load_entries(&self) -> Result<Vec<LogEntry>, String>;
 }
+
+/// Outbound port for exporting filtered raw JSONL lines to external storage.
+pub trait LogExporter: Send + Sync + 'static {
+    /// Persist `content` and return a human-readable destination description (e.g. file path).
+    fn export_jsonl(&self, content: &str) -> Result<String, String>;
+}
