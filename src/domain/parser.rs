@@ -138,7 +138,8 @@ fn parse_object_entry(
         &mut consumed_keys,
     )
     .or_else(|| {
-        map.get("error")
+        map.get("event")
+            .or_else(|| map.get("error"))
             .or_else(|| map.get("err"))
             .map(format_compact_value)
     })
@@ -399,5 +400,16 @@ mod tests {
 
         let no_dot_boundary = parse_line(5, r#"{"level":"info","error_code":"E1"}"#);
         assert!(!no_dot_boundary.matches_query("error:E1"));
+
+        let event_obj = parse_line(6, r#"{"level":"info","event":{"action":"login"}}"#);
+        assert_eq!(event_obj.message, r#"{"action":"login"}"#);
+        assert!(
+            event_obj
+                .fields
+                .iter()
+                .any(|(k, v)| k == "event.action" && v == "login")
+        );
+        assert!(event_obj.matches_query("event:login"));
+        assert!(event_obj.matches_query("event.action:login"));
     }
 }

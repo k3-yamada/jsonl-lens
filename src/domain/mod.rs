@@ -82,6 +82,23 @@ impl LogEntry {
         query.matches(self)
     }
 
+    pub(crate) fn matches_full_text(&self, needle: &str) -> bool {
+        if self.search_haystack.contains(needle) {
+            return true;
+        }
+        if !self.search_haystack.as_bytes().contains(&b'\\') {
+            return false;
+        }
+        if self
+            .searchable_fields
+            .iter()
+            .any(|(k, v)| v.contains(needle) || k.contains(needle))
+        {
+            return true;
+        }
+        self.searchable_fields.is_empty() && self.message.to_ascii_lowercase().contains(needle)
+    }
+
     pub(crate) fn matches_field_query(&self, key: &str, val: &str) -> bool {
         // 1. Match against original JSON keys (including flattened nested keys, parent prefixes, and tracing aliases) first.
         if self.searchable_fields.iter().any(|(k, v)| {

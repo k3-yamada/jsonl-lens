@@ -35,7 +35,7 @@ impl ParsedQuery {
     pub fn matches(&self, entry: &LogEntry) -> bool {
         self.tokens.iter().all(|token| {
             let matched = match &token.matcher {
-                QueryMatcher::FullText(needle) => entry.search_haystack.contains(needle),
+                QueryMatcher::FullText(needle) => entry.matches_full_text(needle),
                 QueryMatcher::Field { key, value } => entry.matches_field_query(key, value),
             };
             if token.negated { !matched } else { matched }
@@ -97,6 +97,63 @@ fn quote_escaped(s: &str) -> String {
     }
     escaped.push('"');
     escaped
+}
+
+/// Close a trailing unclosed double quote so appended click-filter tokens are
+/// parsed as separate conditions rather than absorbed into a quoted value.
+/// Dangling empty quotes (e.g. `msg:"`) are stripped instead of closed to `""`
+/// so they remain ignored as incomplete.
+pub fn close_unclosed_quote(input: &str) -> String {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut saw_char_in_quote = false;
+
+    for ch in input.chars() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+                saw_char_in_quote = true;
+            } else {
+                match ch {
+                    '\\' => {
+                        escaped = true;
+                        saw_char_in_quote = true;
+                    }
+                    '"' => {
+                        in_quotes = false;
+                        saw_char_in_quote = false;
+                    }
+                    _ => {
+                        saw_char_in_quote = true;
+                    }
+                }
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            saw_char_in_quote = false;
+        }
+    }
+
+    if !in_quotes {
+        return input.trim().to_string();
+    }
+
+    let trimmed_start = input.trim_start();
+    if !saw_char_in_quote {
+        return trimmed_start
+            .strip_suffix('"')
+            .unwrap_or(trimmed_start)
+            .trim_end()
+            .to_string();
+    }
+
+    let mut result = String::with_capacity(trimmed_start.len() + 2);
+    result.push_str(trimmed_start);
+    if escaped {
+        result.push('\\');
+    }
+    result.push('"');
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +289,7 @@ fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedQuery, format_field_filter_token};
+    use super::{ParsedQuery, close_unclosed_quote, format_field_filter_token};
     use crate::domain::parser::parse_line;
 
     #[test]
@@ -338,5 +395,31 @@ mod tests {
         assert!(
             ParsedQuery::parse(r#""k8s:app":web"#).contains_positive_field_filter("k8s:app", "web")
         );
+    }
+
+    #[test]
+    fn closes_unclosed_quotes_without_turning_empty_quote_into_literal_empty() {
+        assert_eq!(close_unclosed_quote(r#"msg:"A"#), r#"msg:"A""#);
+        assert_eq!(close_unclosed_quote(r#"msg:"A\"#), r#"msg:"A\\""#);
+        assert_eq!(close_unclosed_quote(r#"msg:""#), "msg:");
+        assert_eq!(close_unclosed_quote(r#"""#), "");
+        assert_eq!(close_unclosed_quote(r#"msg:"A""#), r#"msg:"A""#);
+        assert_eq!(close_unclosed_quote(r#"msg:"A" ""#), r#"msg:"A""#);
+    }
+
+    #[test]
+    fn full_text_search_matches_unescaped_quotes_in_values_and_top_level_strings() {
+        let with_quotes = parse_line(1, r#"{"level":"info","msg":"say \"hi\""}"#);
+        let without_quotes = parse_line(2, r#"{"level":"info","msg":"say hi"}"#);
+        let top_level_str = parse_line(3, r#""say \"hi\"""#);
+
+        let q = ParsedQuery::parse(r#""say \"hi\"""#);
+        assert!(q.matches(&with_quotes));
+        assert!(!q.matches(&without_quotes));
+        assert!(q.matches(&top_level_str));
+
+        let neg = ParsedQuery::parse(r#"-"say \"hi\"""#);
+        assert!(!neg.matches(&with_quotes));
+        assert!(neg.matches(&without_quotes));
     }
 }
