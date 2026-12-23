@@ -216,6 +216,30 @@ pub fn filter_snapshot(
     out
 }
 
+/// Pre-chunked log entries and precomputed level counts built on a background
+/// thread so replacing large datasets on the UI thread stays O(log N).
+#[derive(Debug)]
+pub struct PreparedEntries {
+    entries: ChunkedEntries,
+    counts: LevelCounts,
+}
+
+impl PreparedEntries {
+    pub fn from_vec(entries: Vec<LogEntry>) -> Self {
+        let counts = LevelCounts::from_entries(&entries);
+        let entries = ChunkedEntries::from_vec(entries);
+        Self { entries, counts }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Application-layer state machine managing loaded log entries, active filters,
 /// level counts, retention state, and cursor selection without any UI framework dependency.
 #[derive(Debug)]
@@ -234,6 +258,9 @@ pub struct LogSession {
     selected_entry_id: Option<usize>,
     /// Cached position of `selected_entry_id` inside `filtered_indices`.
     selected_pos: Option<usize>,
+    /// Remembers whether the cursor was at the tail before `filtered_indices`
+    /// became empty (e.g. during a transient 0-match query or deferred reload filter).
+    was_at_end_before_empty: bool,
     /// Configured retention cap for streaming/follow appends.
     max_entries: usize,
     /// Effective retention cap for appends: `max(max_entries, loaded_file_len)`
@@ -242,8 +269,8 @@ pub struct LogSession {
     effective_max_entries: usize,
     /// Number of oldest entries discarded during streaming/follow due to the cap.
     dropped_count: usize,
-    /// Monotonically increasing generation bumped on `replace_entries` or front
-    /// eviction so stale background search indices are never applied to shifted data.
+    /// Monotonically increasing generation bumped on `replace_entries` or
+    /// `replace_last_and_append` so stale background search indices are rejected.
     generation: u64,
 }
 
@@ -258,6 +285,7 @@ impl Default for LogSession {
             parsed_query: ParsedQuery::default(),
             selected_entry_id: None,
             selected_pos: None,
+            was_at_end_before_empty: true,
             max_entries: DEFAULT_MAX_ENTRIES,
             effective_max_entries: DEFAULT_MAX_ENTRIES,
             dropped_count: 0,
@@ -284,32 +312,35 @@ impl LogSession {
         session
     }
 
-    /// Replace all loaded entries (e.g. on initial file load, reload, or rotation).
-    /// File loads are never truncated by `max_entries`; if the loaded file exceeds
-    /// `max_entries`, the effective follow cap expands to preserve loaded lines.
-    /// Returns the displaced `ChunkedEntries` so UI callers can drop large buffers
-    /// on a background thread without stalling rendering.
-    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) -> ChunkedEntries {
+    /// Replace all loaded entries with pre-chunked `PreparedEntries` without
+    /// running the active filter synchronously. Preserves `was_at_end_before_empty`
+    /// and re-anchors selection by `line_number` in O(log N) binary search.
+    /// Returns the displaced `ChunkedEntries` for off-thread deallocation.
+    pub fn replace_prepared_entries_without_filter(
+        &mut self,
+        prepared: PreparedEntries,
+    ) -> ChunkedEntries {
+        let was_at_end = self.is_following_tail();
         let prev_line_number = self
             .selected_entry_id
             .and_then(|id| id.checked_sub(self.base_index))
             .and_then(|idx| self.entries.get(idx))
             .map(|e| e.line_number);
-        self.counts = LevelCounts::from_entries(&entries);
+        self.counts = prepared.counts;
         self.base_index = 0;
         self.dropped_count = 0;
-        self.effective_max_entries = self.max_entries.max(entries.len());
-        let old_entries = std::mem::replace(&mut self.entries, ChunkedEntries::from_vec(entries));
+        self.effective_max_entries = self.max_entries.max(prepared.entries.len());
+        let old_entries = std::mem::replace(&mut self.entries, prepared.entries);
         self.generation = self.generation.wrapping_add(1);
+        self.filtered_indices.clear();
+        self.selected_pos = None;
+        self.was_at_end_before_empty = was_at_end;
 
         self.selected_entry_id = prev_line_number.and_then(|line_no| {
             if self.entries.is_empty() {
                 return None;
             }
-            if let Some(pos) = self.entries.iter().position(|e| e.line_number == line_no) {
-                return Some(pos);
-            }
-            // Binary search on ascending line numbers for nearest surviving line.
+            // Binary search on ascending line numbers lands on exact match or nearest surviving line.
             let mut lo = 0usize;
             let mut hi = self.entries.len();
             while lo < hi {
@@ -326,6 +357,21 @@ impl LogSession {
             }
             Some(lo.min(self.entries.len() - 1))
         });
+        old_entries
+    }
+
+    /// Replace all loaded entries without running the active filter synchronously.
+    pub fn replace_entries_without_filter(&mut self, entries: Vec<LogEntry>) -> ChunkedEntries {
+        self.replace_prepared_entries_without_filter(PreparedEntries::from_vec(entries))
+    }
+
+    /// Replace all loaded entries (e.g. on initial file load, reload, or rotation).
+    /// File loads are never truncated by `max_entries`; if the loaded file exceeds
+    /// `max_entries`, the effective follow cap expands to preserve loaded lines.
+    /// Returns the displaced `ChunkedEntries` so UI callers can drop large buffers
+    /// on a background thread without stalling rendering.
+    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) -> ChunkedEntries {
+        let old_entries = self.replace_entries_without_filter(entries);
         self.rebuild_filtered();
         old_entries
     }
@@ -334,6 +380,22 @@ impl LogSession {
     pub fn is_at_end(&self) -> bool {
         self.filtered_indices.is_empty()
             || self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1))
+    }
+
+    /// Returns whether follow mode should treat the cursor as being at the tail.
+    /// When `filtered_indices` is empty but a prior `selected_entry_id` is still
+    /// anchored (e.g. across a transient 0-match query or deferred reload filter),
+    /// returns whether the cursor was at the end before the list became empty.
+    pub fn is_following_tail(&self) -> bool {
+        if self.filtered_indices.is_empty() {
+            if self.selected_entry_id.is_some() {
+                self.was_at_end_before_empty
+            } else {
+                true
+            }
+        } else {
+            self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1))
+        }
     }
 
     /// Append newly arrived entries incrementally without rescanning existing rows.
@@ -349,7 +411,7 @@ impl LogSession {
         auto_follow: bool,
         defer_filter_update: bool,
     ) -> bool {
-        let was_at_end = self.is_at_end();
+        let was_at_end = self.is_following_tail();
         if !self.entries.is_empty() {
             let last_id = self.base_index + self.entries.len() - 1;
             self.entries.pop_back(&mut self.counts);
@@ -394,7 +456,7 @@ impl LogSession {
         if new_entries.is_empty() {
             return false;
         }
-        let was_at_end = self.is_at_end();
+        let was_at_end = self.is_following_tail();
         let start_id = self.base_index + self.entries.len();
 
         for (offset, entry) in new_entries.into_iter().enumerate() {
@@ -437,6 +499,7 @@ impl LogSession {
 
             if self.filtered_indices.is_empty() {
                 self.selected_pos = None;
+                self.was_at_end_before_empty = was_at_end;
                 if self
                     .selected_entry_id
                     .is_some_and(|id| id < self.base_index)
@@ -589,7 +652,7 @@ impl LogSession {
         if snapshot_generation != self.generation {
             return false;
         }
-        let was_at_end = self.is_at_end();
+        let was_at_end = self.is_following_tail();
         let snapshot_end_id = snapshot_base_index.saturating_add(snapshot_len);
 
         // Retain surviving matches from the snapshot using monotonic entry IDs.
@@ -770,14 +833,18 @@ impl LogSession {
     }
 
     fn apply_filtered_ids(&mut self, filtered_ids: VecDeque<usize>) {
-        self.filtered_indices = filtered_ids;
-
-        if self.filtered_indices.is_empty() {
+        if filtered_ids.is_empty() {
+            if !self.filtered_indices.is_empty() {
+                self.was_at_end_before_empty =
+                    self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1));
+            }
+            self.filtered_indices = filtered_ids;
             // Keep `selected_entry_id` intact so clearing or editing a transient
             // 0-match query restores the previously selected entry.
             self.selected_pos = None;
             return;
         }
+        self.filtered_indices = filtered_ids;
 
         let Some(prev_id) = self.selected_entry_id else {
             self.selected_pos = Some(0);
@@ -1139,5 +1206,167 @@ malformed raw stderr line"#
             stale,
             false,
         ));
+    }
+
+    #[test]
+    fn zero_match_background_search_preserves_middle_selection_and_tail_follow() {
+        use crate::usecase::session::PreparedEntries;
+
+        let mut raw = String::new();
+        for i in 1..=3_000 {
+            raw.push_str(&format!(r#"{{"level":"ERROR","msg":"err {i}"}}"#));
+            raw.push('\n');
+        }
+        let mut session = LogSession::new();
+        session.replace_entries(parse_jsonl_str(&raw));
+
+        // Middle selection (line #101) -> 0-match -> consecutive 0-match -> full match restores #101
+        session.select_pos(100);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(101));
+
+        session.set_query_state("level:errpr");
+        let snap_empty1 = session.snapshot_for_search();
+        let empty1 = filter_snapshot(
+            &snap_empty1.entries,
+            &snap_empty1.filter,
+            &snap_empty1.parsed_query,
+        );
+        assert!(empty1.is_empty());
+        assert!(session.apply_background_search_result(
+            snap_empty1.generation,
+            snap_empty1.snapshot_base_index,
+            snap_empty1.snapshot_len,
+            empty1,
+            true,
+        ));
+        assert!(session.selected_entry().is_none());
+        assert!(!session.is_following_tail());
+
+        // Consecutive 0-match must not overwrite `was_at_end_before_empty`
+        session.set_query_state("level:errprx");
+        let snap_empty2 = session.snapshot_for_search();
+        let empty2 = filter_snapshot(
+            &snap_empty2.entries,
+            &snap_empty2.filter,
+            &snap_empty2.parsed_query,
+        );
+        assert!(session.apply_background_search_result(
+            snap_empty2.generation,
+            snap_empty2.snapshot_base_index,
+            snap_empty2.snapshot_len,
+            empty2,
+            true,
+        ));
+        assert!(!session.is_following_tail());
+
+        session.set_query_state("level:error");
+        let snap_full = session.snapshot_for_search();
+        let full = filter_snapshot(
+            &snap_full.entries,
+            &snap_full.filter,
+            &snap_full.parsed_query,
+        );
+        assert_eq!(full.len(), 3_000);
+        assert!(session.apply_background_search_result(
+            snap_full.generation,
+            snap_full.snapshot_base_index,
+            snap_full.snapshot_len,
+            full,
+            true,
+        ));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(101));
+
+        // Tail selection (line #3,000) -> 0-match -> append 5 lines -> full match selects #3,005 and continues following
+        session.select_last();
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3_000));
+        session.set_query_state("level:errpr");
+        let snap_tail_empty = session.snapshot_for_search();
+        let tail_empty = filter_snapshot(
+            &snap_tail_empty.entries,
+            &snap_tail_empty.filter,
+            &snap_tail_empty.parsed_query,
+        );
+        assert!(session.apply_background_search_result(
+            snap_tail_empty.generation,
+            snap_tail_empty.snapshot_base_index,
+            snap_tail_empty.snapshot_len,
+            tail_empty,
+            true,
+        ));
+        assert!(session.is_following_tail());
+
+        let mut appended = String::new();
+        for i in 3_001..=3_005 {
+            appended.push_str(&format!(r#"{{"level":"ERROR","msg":"err {i}"}}"#));
+            appended.push('\n');
+        }
+        let (extra, _) = parse_jsonl_bytes_from_line(appended.as_bytes(), 3_001);
+        session.append_entries_with_search_state(extra, true, true);
+
+        session.set_query_state("level:error");
+        let snap_tail_full = session.snapshot_for_search();
+        let tail_full = filter_snapshot(
+            &snap_tail_full.entries,
+            &snap_tail_full.filter,
+            &snap_tail_full.parsed_query,
+        );
+        assert!(session.apply_background_search_result(
+            snap_tail_full.generation,
+            snap_tail_full.snapshot_base_index,
+            snap_tail_full.snapshot_len,
+            tail_full,
+            true,
+        ));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3_005));
+
+        let (extra2, _) =
+            parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"err 3006"}"#, 3_006);
+        assert!(session.append_entries(extra2, true));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3_006));
+
+        // Verify PreparedEntries length helper
+        let prepared = PreparedEntries::from_vec(parse_jsonl_str(&raw));
+        assert_eq!(prepared.len(), 3_000);
+        assert!(!prepared.is_empty());
+    }
+
+    #[test]
+    fn replace_prepared_entries_without_filter_preserves_selection_for_deferred_search() {
+        use crate::usecase::session::PreparedEntries;
+
+        let mut raw = String::new();
+        for i in 1..=30 {
+            let svc = if i % 3 == 0 { "checkout" } else { "api" };
+            raw.push_str(&format!(
+                r#"{{"level":"INFO","service":"{svc}","msg":"m {i}"}}"#
+            ));
+            raw.push('\n');
+        }
+        let mut session = LogSession::new();
+        session.replace_entries(parse_jsonl_str(&raw));
+        session.set_query("service:checkout");
+        assert_eq!(session.filtered_len(), 10);
+        session.select_pos(4); // 5th checkout entry -> line #15
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(15));
+
+        let prepared = PreparedEntries::from_vec(parse_jsonl_str(&raw));
+        let displaced = session.replace_prepared_entries_without_filter(prepared);
+        assert_eq!(displaced.len(), 30);
+        // Filter was NOT run synchronously
+        assert_eq!(session.filtered_len(), 0);
+        assert_eq!(session.filter().query, "service:checkout");
+        assert!(!session.is_following_tail());
+
+        let snap = session.snapshot_for_search();
+        let indices = filter_snapshot(&snap.entries, &snap.filter, &snap.parsed_query);
+        assert!(session.apply_background_search_result(
+            snap.generation,
+            snap.snapshot_base_index,
+            snap.snapshot_len,
+            indices,
+            false,
+        ));
+        assert_eq!(session.filtered_len(), 10);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(15));
     }
 }

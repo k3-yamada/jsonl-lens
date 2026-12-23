@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use jsonl_lens::domain::parser::parse_jsonl_bytes;
-use jsonl_lens::usecase::session::LogSession;
+use jsonl_lens::usecase::session::{LogSession, PreparedEntries};
 
 fn generate_synthetic_jsonl(lines: usize) -> Vec<u8> {
     let mut out = String::with_capacity(lines * 200);
@@ -128,4 +128,14 @@ fn main() {
         t2.elapsed().as_secs_f64() * 1000.0,
         capped.dropped_count()
     );
+
+    // Measure UI-thread reload swap time with an active complex filter (Issue #37.1).
+    let reload_prepared =
+        PreparedEntries::from_vec(parse_jsonl_bytes(&generate_synthetic_jsonl(lines)));
+    capped.set_query_state("Request handled order -zzz");
+    let t3 = Instant::now();
+    let displaced = capped.replace_prepared_entries_without_filter(reload_prepared);
+    let swap_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    println!("Reload swap UI-thread ({lines} lines, active filter): {swap_ms:.3}ms");
+    drop(displaced);
 }

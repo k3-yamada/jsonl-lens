@@ -15,7 +15,12 @@ use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
 use crate::presentation::search_input::SearchInputBuffer;
 use crate::usecase::port::{LogExporter, LogSource, LogUpdate};
-use crate::usecase::session::{LogSession, filter_snapshot};
+use crate::usecase::session::{LogSession, PreparedEntries, filter_snapshot};
+
+enum PolledUpdate {
+    Replace(PreparedEntries),
+    Other(LogUpdate),
+}
 
 const ASYNC_FILTER_THRESHOLD: usize = 2_000;
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -79,6 +84,7 @@ pub struct LogInspectorView {
     search_input: SearchInputBuffer,
     search_focused: bool,
     follow_mode: bool,
+    has_loaded: bool,
     loading: bool,
     searching: bool,
     load_error: Option<SharedString>,
@@ -103,6 +109,7 @@ impl LogInspectorView {
             search_input: SearchInputBuffer::new(),
             search_focused: false,
             follow_mode: is_streaming,
+            has_loaded: false,
             loading: !is_streaming,
             searching: false,
             load_error: None,
@@ -121,7 +128,7 @@ impl LogInspectorView {
         if is_streaming {
             view.start_streaming(cx);
         } else {
-            view.reload_async(cx);
+            view.start_load_async(cx);
         }
         view
     }
@@ -193,14 +200,33 @@ impl LogInspectorView {
                     .await;
                 let source_for_poll = Arc::clone(&source);
                 let result = cx
-                    .background_spawn(async move { source_for_poll.poll_follow() })
+                    .background_spawn(async move {
+                        source_for_poll.poll_follow().map(|opt| {
+                            opt.map(|update| match update {
+                                LogUpdate::Replace(entries) => {
+                                    PolledUpdate::Replace(PreparedEntries::from_vec(entries))
+                                }
+                                other => PolledUpdate::Other(other),
+                            })
+                        })
+                    })
                     .await;
                 let ok = this.update(cx, |view, cx| {
                     if !view.follow_mode {
                         return;
                     }
                     match result {
-                        Ok(Some(update)) => {
+                        Ok(Some(PolledUpdate::Replace(prepared))) => {
+                            let label = view.source.label();
+                            let total = prepared.len();
+                            view.apply_replaced_entries(
+                                prepared,
+                                format!("File rotated/reloaded ({total} lines from {label})"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Ok(Some(PolledUpdate::Other(update))) => {
                             view.apply_log_update(update, cx);
                             cx.notify();
                         }
@@ -218,28 +244,50 @@ impl LogInspectorView {
         }));
     }
 
+    fn apply_replaced_entries(
+        &mut self,
+        prepared: PreparedEntries,
+        status_message: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Cancel any in-flight search against the previous dataset.
+        self._search_task = None;
+        self.searching = false;
+        self.load_error = None;
+        let should_defer_filter = prepared.len() > ASYNC_FILTER_THRESHOLD;
+        let old_entries = self
+            .session
+            .replace_prepared_entries_without_filter(prepared);
+        if !old_entries.is_empty() {
+            cx.background_spawn(async move {
+                drop(old_entries);
+            })
+            .detach();
+        }
+        self.status_message = status_message.into();
+        if should_defer_filter {
+            self.schedule_filter_refresh(cx);
+        } else {
+            let was_at_end = self.session.is_following_tail();
+            self.session.rebuild_filtered();
+            if self.follow_mode && was_at_end {
+                self.session.select_last();
+            }
+            self.sync_scroll();
+        }
+    }
+
     fn apply_log_update(&mut self, update: LogUpdate, cx: &mut Context<Self>) {
         let label = self.source.label();
         match update {
             LogUpdate::Replace(entries) => {
-                // Cancel any in-flight search against the previous dataset.
-                self._search_task = None;
-                self.searching = false;
-                self.load_error = None;
-                let old_entries = self.session.replace_entries(entries);
-                if !old_entries.is_empty() {
-                    cx.background_spawn(async move {
-                        drop(old_entries);
-                    })
-                    .detach();
-                }
-                let total = self.session.total_len();
-                if self.follow_mode {
-                    self.session.select_last();
-                }
-                self.sync_scroll();
-                self.status_message =
-                    format!("File rotated/reloaded ({total} lines from {label})").into();
+                let prepared = PreparedEntries::from_vec(entries);
+                let total = prepared.len();
+                self.apply_replaced_entries(
+                    prepared,
+                    format!("File rotated/reloaded ({total} lines from {label})"),
+                    cx,
+                );
             }
             LogUpdate::Append(entries) => {
                 self.load_error = None;
@@ -285,6 +333,15 @@ impl LogInspectorView {
             cx.notify();
             return;
         }
+        if (self.has_loaded || self.loading) && !self.source.supports_reload() {
+            self.status_message = "Reload is not supported for this source".into();
+            cx.notify();
+            return;
+        }
+        self.start_load_async(cx);
+    }
+
+    fn start_load_async(&mut self, cx: &mut Context<Self>) {
         let source = Arc::clone(&self.source);
         let label = source.label();
         self.loading = true;
@@ -294,29 +351,22 @@ impl LogInspectorView {
 
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { source.load_entries() })
+                .background_spawn(
+                    async move { source.load_entries().map(PreparedEntries::from_vec) },
+                )
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
                 match result {
-                    Ok(entries) => {
-                        view._search_task = None;
-                        view.searching = false;
-                        view.load_error = None;
-                        let old_entries = view.session.replace_entries(entries);
-                        if !old_entries.is_empty() {
-                            cx.background_spawn(async move {
-                                drop(old_entries);
-                            })
-                            .detach();
-                        }
-                        let total = view.session.total_len();
-                        if view.follow_mode {
-                            view.session.select_last();
-                        }
-                        view.sync_scroll();
-                        view.status_message = format!("Loaded {total} lines from {label}").into();
+                    Ok(prepared) => {
+                        view.has_loaded = true;
+                        let total = prepared.len();
+                        view.apply_replaced_entries(
+                            prepared,
+                            format!("Loaded {total} lines from {label}"),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         let err_msg: SharedString = err.into();
@@ -381,7 +431,11 @@ impl LogInspectorView {
         if self.session.total_len() <= ASYNC_FILTER_THRESHOLD {
             self._search_task = None;
             self.searching = false;
+            let was_at_end = self.session.is_following_tail();
             self.session.rebuild_filtered();
+            if self.follow_mode && was_at_end {
+                self.session.select_last();
+            }
             self.sync_scroll();
             cx.notify();
             return;
@@ -1139,6 +1193,8 @@ impl LogInspectorView {
                 (err.clone(), theme::RED)
             } else if self.loading {
                 ("Loading log entries...".into(), theme::TEXT_MUTED)
+            } else if self.searching {
+                ("Filtering log entries...".into(), theme::TEXT_MUTED)
             } else {
                 (
                     "No log lines match the active filters.".into(),
@@ -2357,5 +2413,195 @@ mod tests {
             view1.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
             Some(101)
         );
+    }
+
+    #[gpui::test]
+    async fn zero_match_search_restores_middle_row_and_keeps_tail_follow_on_large_dataset(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::usecase::port::LogUpdate;
+
+        fn make_error_lines(start: usize, count: usize) -> String {
+            let mut out = String::new();
+            for i in start..(start + count) {
+                out.push_str(&format!(
+                    r#"{{"level":"ERROR","service":"api","msg":"err {i}"}}"#
+                ));
+                out.push('\n');
+            }
+            out
+        }
+
+        let source: Arc<dyn LogSource> =
+            Arc::new(StdinLogSource::from_string(make_error_lines(1, 3_000)));
+        let view = cx.new(|cx| LogInspectorView::new(source, cx));
+        cx.run_until_parked();
+
+        // Enable follow mode and select a middle row (#101).
+        view.update(cx, |v, cx| {
+            v.follow_mode = true;
+            v.select_pos(100, cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(101)
+        );
+
+        // Typo query (0 matches), then fix query -> must return to line #101, NOT line #3,000 (#36).
+        view.update(cx, |v, cx| v.set_query("level:errpr", cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 0);
+
+        view.update(cx, |v, cx| v.set_query("level:error", cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_000);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(101)
+        );
+
+        // Now select the tail row (#3,000), pass through 0 matches, fix query, and append -> follow continues (#36).
+        view.update(cx, |v, cx| v.select_pos(2_999, cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_000)
+        );
+
+        view.update(cx, |v, cx| v.set_query("level:errpr", cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 0);
+
+        view.update(cx, |v, cx| v.set_query("level:error", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_000)
+        );
+
+        let (more, _) = parse_jsonl_bytes_from_line(make_error_lines(3_001, 5).as_bytes(), 3_001);
+        view.update(cx, |v, cx| v.apply_log_update(LogUpdate::Append(more), cx));
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_005);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            Some(3_005)
+        );
+    }
+
+    #[gpui::test]
+    async fn reload_large_dataset_with_active_filter_defers_search_and_preserves_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::usecase::port::LogUpdate;
+
+        fn make_mixed_lines(start: usize, count: usize) -> String {
+            let mut out = String::new();
+            for i in start..(start + count) {
+                let svc = if i % 10 == 1 { "checkout" } else { "api" };
+                out.push_str(&format!(
+                    r#"{{"level":"INFO","service":"{svc}","msg":"line {i}"}}"#
+                ));
+                out.push('\n');
+            }
+            out
+        }
+
+        let source: Arc<dyn LogSource> =
+            Arc::new(StdinLogSource::from_string(make_mixed_lines(1, 3_000)));
+        let view = cx.new(|cx| LogInspectorView::new(source, cx));
+        cx.run_until_parked();
+
+        view.update(cx, |v, cx| v.set_query("service:checkout", cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 300);
+
+        view.update(cx, |v, cx| v.select_pos(50, cx));
+        let expected_line = view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number));
+        assert_eq!(expected_line, Some(501));
+
+        // Replace with 3,000 fresh lines -> filter must be deferred to background task (#37.1).
+        let (fresh, _) = parse_jsonl_bytes_from_line(make_mixed_lines(1, 3_000).as_bytes(), 1);
+        view.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Replace(fresh), cx)
+        });
+        assert!(view.read_with(cx, |v, _| v.searching));
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 0);
+
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |v, _| v.searching));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.query().to_string()),
+            "service:checkout"
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 300);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+            expected_line
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn named_pipe_reload_does_not_block_and_preserves_loaded_entries(
+        cx: &mut TestAppContext,
+    ) {
+        use std::fs::OpenOptions;
+
+        cx.update(register_keybindings);
+
+        let fifo_path = std::env::temp_dir().join(format!(
+            "jsonl_lens_view_fifo_test_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&fifo_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should succeed on Unix");
+        assert!(status.success());
+
+        // Start writer BEFORE opening the view so the initial FIFO read finishes cleanly.
+        let writer_path = fifo_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = OpenOptions::new().write(true).open(&writer_path).unwrap();
+            writeln!(f, r#"{{"level":"INFO","msg":"fifo line 1"}}"#).unwrap();
+            writeln!(f, r#"{{"level":"ERROR","msg":"fifo line 2"}}"#).unwrap();
+        });
+
+        let file_source = Arc::new(FileLogSource::new(fifo_path.clone()));
+        let source_for_view: Arc<dyn LogSource> = file_source.clone();
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view = cx.new(|cx| LogInspectorView::new(source_for_view, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        writer.join().unwrap();
+
+        let view = window.root(&mut cx).unwrap();
+        assert!(!view.read_with(&cx, |v, _| v.loading));
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 2);
+        assert!(!file_source.supports_reload());
+
+        // Press `r` with NO writer attached -> must not block, must keep the 2 loaded lines (#37.2).
+        cx.simulate_keystrokes("r");
+        cx.run_until_parked();
+        assert!(!view.read_with(&cx, |v, _| v.loading));
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 2);
+        assert!(view.read_with(&cx, |v, _| v.load_error().is_none()));
+        assert!(
+            view.read_with(&cx, |v, _| v.status_message.contains("not supported")),
+            "unexpected status message: {}",
+            view.read_with(&cx, |v, _| v.status_message.to_string())
+        );
+
+        let _ = std::fs::remove_file(fifo_path);
     }
 }
