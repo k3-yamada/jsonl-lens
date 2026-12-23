@@ -105,7 +105,7 @@ impl LogInspectorView {
         let mut view = Self {
             source,
             exporter: None,
-            session: LogSession::new(),
+            session: LogSession::new().with_stick_to_tail(is_streaming),
             search_input: SearchInputBuffer::new(),
             search_focused: false,
             follow_mode: is_streaming,
@@ -268,11 +268,7 @@ impl LogInspectorView {
         if should_defer_filter {
             self.schedule_filter_refresh(cx);
         } else {
-            let was_at_end = self.session.is_following_tail();
-            self.session.rebuild_filtered();
-            if self.follow_mode && was_at_end {
-                self.session.select_last();
-            }
+            self.session.rebuild_filtered_with_follow(self.follow_mode);
             self.sync_scroll();
         }
     }
@@ -431,11 +427,7 @@ impl LogInspectorView {
         if self.session.total_len() <= ASYNC_FILTER_THRESHOLD {
             self._search_task = None;
             self.searching = false;
-            let was_at_end = self.session.is_following_tail();
-            self.session.rebuild_filtered();
-            if self.follow_mode && was_at_end {
-                self.session.select_last();
-            }
+            self.session.rebuild_filtered_with_follow(self.follow_mode);
             self.sync_scroll();
             cx.notify();
             return;
@@ -2603,5 +2595,83 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(fifo_path);
+    }
+
+    #[gpui::test]
+    async fn enabling_follow_during_zero_matches_follows_incoming_lines(cx: &mut TestAppContext) {
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::presentation::inspector_view::ToggleFollow;
+        use crate::usecase::port::LogUpdate;
+
+        for initial_count in [500_usize, 3_000_usize] {
+            let path = std::env::temp_dir().join(format!(
+                "jsonl_lens_follow_zero_match_{}_{}.jsonl",
+                std::process::id(),
+                initial_count
+            ));
+            let mut content = String::new();
+            for i in 1..=initial_count {
+                content.push_str(&format!(r#"{{"level":"INFO","msg":"info {i}"}}"#));
+                content.push('\n');
+            }
+            std::fs::write(&path, &content).unwrap();
+
+            let source: Arc<dyn LogSource> = Arc::new(FileLogSource::new(path.clone()));
+            let window = cx
+                .update(|cx| {
+                    cx.open_window(Default::default(), move |window, cx| {
+                        let view = cx.new(|cx| LogInspectorView::new(source, cx));
+                        view.focus_handle(cx).focus(window, cx);
+                        view
+                    })
+                })
+                .await
+                .unwrap();
+            let mut vcx = VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            let view = window.root(&mut vcx).unwrap();
+            let focus = view.read_with(&vcx, |v, _| v.focus_handle.clone());
+
+            // 1. Select middle row (#101).
+            view.update(&mut vcx, |v, cx| v.select_pos(100, cx));
+            assert_eq!(
+                view.read_with(&vcx, |v, _| v.selected_entry().map(|e| e.line_number)),
+                Some(101)
+            );
+
+            // 2. Search `level:error` -> 0 matches.
+            view.update(&mut vcx, |v, cx| v.set_query("level:error", cx));
+            vcx.run_until_parked();
+            assert_eq!(view.read_with(&vcx, |v, _| v.filtered_len()), 0);
+
+            // 3. Turn follow ON while 0 lines match (#39).
+            vcx.update(|window, cx| {
+                focus.dispatch_action(&ToggleFollow, window, cx);
+            });
+            assert!(view.read_with(&vcx, |v, _| v.is_following()));
+            assert!(view.read_with(&vcx, |v, _| v.session.stick_to_tail()));
+
+            // 4. Append 2 ERROR lines x 3 batches (= 6 matching lines).
+            for batch_ix in 0..3 {
+                let start = initial_count + 1 + batch_ix * 2;
+                let batch_str = format!(
+                    "{{\"level\":\"ERROR\",\"msg\":\"err {start}\"}}\n{{\"level\":\"ERROR\",\"msg\":\"err {}\"}}\n",
+                    start + 1
+                );
+                let (entries, _) = parse_jsonl_bytes_from_line(batch_str.as_bytes(), start);
+                view.update(&mut vcx, |v, cx| {
+                    v.apply_log_update(LogUpdate::Append(entries), cx)
+                });
+            }
+
+            assert_eq!(view.read_with(&vcx, |v, _| v.filtered_len()), 6);
+            assert_eq!(
+                view.read_with(&vcx, |v, _| v.session.selected_pos()),
+                Some(5),
+                "expected follow to track 6th of 6 lines for initial_count={initial_count}"
+            );
+
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

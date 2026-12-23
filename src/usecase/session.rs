@@ -258,9 +258,9 @@ pub struct LogSession {
     selected_entry_id: Option<usize>,
     /// Cached position of `selected_entry_id` inside `filtered_indices`.
     selected_pos: Option<usize>,
-    /// Remembers whether the cursor was at the tail before `filtered_indices`
-    /// became empty (e.g. during a transient 0-match query or deferred reload filter).
-    was_at_end_before_empty: bool,
+    /// Explicit user intent to stay pinned to the latest visible row when follow mode is active.
+    /// Mutated ONLY by user selection / follow operations — never by search, append, eviction, or reload.
+    stick_to_tail: bool,
     /// Configured retention cap for streaming/follow appends.
     max_entries: usize,
     /// Effective retention cap for appends: `max(max_entries, loaded_file_len)`
@@ -285,7 +285,7 @@ impl Default for LogSession {
             parsed_query: ParsedQuery::default(),
             selected_entry_id: None,
             selected_pos: None,
-            was_at_end_before_empty: true,
+            stick_to_tail: true,
             max_entries: DEFAULT_MAX_ENTRIES,
             effective_max_entries: DEFAULT_MAX_ENTRIES,
             dropped_count: 0,
@@ -306,21 +306,29 @@ impl LogSession {
         self
     }
 
+    pub fn with_stick_to_tail(mut self, stick_to_tail: bool) -> Self {
+        self.stick_to_tail = stick_to_tail;
+        self
+    }
+
+    pub fn stick_to_tail(&self) -> bool {
+        self.stick_to_tail
+    }
+
     pub fn from_entries(entries: Vec<LogEntry>) -> Self {
-        let mut session = Self::new();
+        let mut session = Self::new().with_stick_to_tail(false);
         session.replace_entries(entries);
         session
     }
 
     /// Replace all loaded entries with pre-chunked `PreparedEntries` without
-    /// running the active filter synchronously. Preserves `was_at_end_before_empty`
-    /// and re-anchors selection by `line_number` in O(log N) binary search.
+    /// running the active filter synchronously. Never modifies `stick_to_tail`;
+    /// re-anchors selection by `line_number` in O(log N) binary search.
     /// Returns the displaced `ChunkedEntries` for off-thread deallocation.
     pub fn replace_prepared_entries_without_filter(
         &mut self,
         prepared: PreparedEntries,
     ) -> ChunkedEntries {
-        let was_at_end = self.is_following_tail();
         let prev_line_number = self
             .selected_entry_id
             .and_then(|id| id.checked_sub(self.base_index))
@@ -334,7 +342,6 @@ impl LogSession {
         self.generation = self.generation.wrapping_add(1);
         self.filtered_indices.clear();
         self.selected_pos = None;
-        self.was_at_end_before_empty = was_at_end;
 
         self.selected_entry_id = prev_line_number.and_then(|line_no| {
             if self.entries.is_empty() {
@@ -376,25 +383,14 @@ impl LogSession {
         old_entries
     }
 
-    /// Returns true if the current selection is at the last filtered row (or no rows exist yet).
-    pub fn is_at_end(&self) -> bool {
-        self.filtered_indices.is_empty()
-            || self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1))
-    }
-
-    /// Returns whether follow mode should treat the cursor as being at the tail.
-    /// When `filtered_indices` is empty but a prior `selected_entry_id` is still
-    /// anchored (e.g. across a transient 0-match query or deferred reload filter),
-    /// returns whether the cursor was at the end before the list became empty.
-    pub fn is_following_tail(&self) -> bool {
-        if self.filtered_indices.is_empty() {
-            if self.selected_entry_id.is_some() {
-                self.was_at_end_before_empty
-            } else {
-                true
-            }
+    /// Snap selection to the last filtered row without changing `stick_to_tail`.
+    fn snap_selection_to_last(&mut self) -> bool {
+        if let Some(last) = self.filtered_indices.len().checked_sub(1) {
+            self.selected_pos = Some(last);
+            self.selected_entry_id = Some(self.filtered_indices[last]);
+            true
         } else {
-            self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1))
+            false
         }
     }
 
@@ -411,7 +407,6 @@ impl LogSession {
         auto_follow: bool,
         defer_filter_update: bool,
     ) -> bool {
-        let was_at_end = self.is_following_tail();
         if !self.entries.is_empty() {
             let last_id = self.base_index + self.entries.len() - 1;
             self.entries.pop_back(&mut self.counts);
@@ -423,9 +418,7 @@ impl LogSession {
                     self.selected_pos = None;
                     self.selected_entry_id = None;
                 } else {
-                    let last = self.filtered_indices.len() - 1;
-                    self.selected_pos = Some(last);
-                    self.selected_entry_id = Some(self.filtered_indices[last]);
+                    self.snap_selection_to_last();
                 }
             }
             self.generation = self.generation.wrapping_add(1);
@@ -433,10 +426,11 @@ impl LogSession {
 
         let followed =
             self.append_entries_with_search_state(new_entries, auto_follow, defer_filter_update);
-        if !defer_filter_update && auto_follow && was_at_end && !self.filtered_indices.is_empty() {
-            let last = self.filtered_indices.len() - 1;
-            self.selected_pos = Some(last);
-            self.selected_entry_id = Some(self.filtered_indices[last]);
+        if !defer_filter_update
+            && auto_follow
+            && self.stick_to_tail
+            && self.snap_selection_to_last()
+        {
             true
         } else {
             followed
@@ -456,7 +450,6 @@ impl LogSession {
         if new_entries.is_empty() {
             return false;
         }
-        let was_at_end = self.is_following_tail();
         let start_id = self.base_index + self.entries.len();
 
         for (offset, entry) in new_entries.into_iter().enumerate() {
@@ -499,7 +492,6 @@ impl LogSession {
 
             if self.filtered_indices.is_empty() {
                 self.selected_pos = None;
-                self.was_at_end_before_empty = was_at_end;
                 if self
                     .selected_entry_id
                     .is_some_and(|id| id < self.base_index)
@@ -522,14 +514,7 @@ impl LogSession {
             self.selected_entry_id = Some(self.filtered_indices[0]);
         }
 
-        if !defer_filter_update && auto_follow && was_at_end && !self.filtered_indices.is_empty() {
-            let last = self.filtered_indices.len() - 1;
-            self.selected_pos = Some(last);
-            self.selected_entry_id = Some(self.filtered_indices[last]);
-            true
-        } else {
-            false
-        }
+        !defer_filter_update && auto_follow && self.stick_to_tail && self.snap_selection_to_last()
     }
 
     pub fn total_len(&self) -> usize {
@@ -590,6 +575,7 @@ impl LogSession {
         let entry_id = *self.filtered_indices.get(pos)?;
         self.selected_entry_id = Some(entry_id);
         self.selected_pos = Some(pos);
+        self.stick_to_tail = pos + 1 == self.filtered_indices.len();
         Some(pos)
     }
 
@@ -617,6 +603,7 @@ impl LogSession {
     }
 
     pub fn select_last(&mut self) -> Option<usize> {
+        self.stick_to_tail = true;
         let last = self.filtered_indices.len().checked_sub(1)?;
         self.select_pos(last)
     }
@@ -639,8 +626,8 @@ impl LogSession {
     /// - Front evictions do NOT invalidate the search: indices from the snapshot are
     ///   shifted using `snapshot_base_index` vs `self.base_index`, evicted IDs are
     ///   dropped, and newly appended entries after `snapshot_end_id` are caught up.
-    /// - If `auto_follow` is true and the cursor was at the end before applying,
-    ///   advances selection to the new last visible row so follow continues (#33).
+    /// - If `auto_follow` is true and `stick_to_tail` is true, snaps selection to
+    ///   the new last visible row without modifying `stick_to_tail` (#33, #36, #40).
     pub fn apply_background_search_result(
         &mut self,
         snapshot_generation: u64,
@@ -652,7 +639,6 @@ impl LogSession {
         if snapshot_generation != self.generation {
             return false;
         }
-        let was_at_end = self.is_following_tail();
         let snapshot_end_id = snapshot_base_index.saturating_add(snapshot_len);
 
         // Retain surviving matches from the snapshot using monotonic entry IDs.
@@ -676,8 +662,8 @@ impl LogSession {
         }
 
         self.apply_filtered_ids(merged_ids);
-        if auto_follow && was_at_end && !self.filtered_indices.is_empty() {
-            self.select_last();
+        if auto_follow && self.stick_to_tail {
+            self.snap_selection_to_last();
         }
         true
     }
@@ -824,6 +810,13 @@ impl LogSession {
         self.apply_filtered_indices(indices);
     }
 
+    pub fn rebuild_filtered_with_follow(&mut self, auto_follow: bool) {
+        self.rebuild_filtered();
+        if auto_follow && self.stick_to_tail {
+            self.snap_selection_to_last();
+        }
+    }
+
     /// Apply precomputed 0-based filtered indices (e.g. from a background search task)
     /// while preserving selection on the same entry or nearest surviving neighbor.
     pub fn apply_filtered_indices(&mut self, filtered_indices: Vec<usize>) {
@@ -833,18 +826,13 @@ impl LogSession {
     }
 
     fn apply_filtered_ids(&mut self, filtered_ids: VecDeque<usize>) {
-        if filtered_ids.is_empty() {
-            if !self.filtered_indices.is_empty() {
-                self.was_at_end_before_empty =
-                    self.selected_pos == Some(self.filtered_indices.len().saturating_sub(1));
-            }
-            self.filtered_indices = filtered_ids;
+        self.filtered_indices = filtered_ids;
+        if self.filtered_indices.is_empty() {
             // Keep `selected_entry_id` intact so clearing or editing a transient
             // 0-match query restores the previously selected entry.
             self.selected_pos = None;
             return;
         }
-        self.filtered_indices = filtered_ids;
 
         let Some(prev_id) = self.selected_entry_id else {
             self.selected_pos = Some(0);
@@ -1034,9 +1022,9 @@ malformed raw stderr line"#
 {"level":"INFO","msg":"line 2"}"#,
         ));
 
-        // Cursor starts at row 0 (older line, NOT at end)
+        // Cursor starts at row 0 (older line, NOT pinned to tail)
         assert_eq!(session.selected_pos(), Some(0));
-        assert!(!session.is_at_end());
+        assert!(!session.stick_to_tail());
 
         let (batch1, next_line) =
             parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"line 3"}"#, 3);
@@ -1051,7 +1039,7 @@ malformed raw stderr line"#
 
         // Move to the end, then append with auto_follow = true -> advances to new last row
         session.select_last();
-        assert!(session.is_at_end());
+        assert!(session.stick_to_tail());
         let (batch2, _) = parse_jsonl_bytes_from_line(br#"{"level":"WARN","msg":"line 4"}"#, 4);
         let followed = session.append_entries(batch2, true);
         assert!(followed);
@@ -1240,9 +1228,9 @@ malformed raw stderr line"#
             true,
         ));
         assert!(session.selected_entry().is_none());
-        assert!(!session.is_following_tail());
+        assert!(!session.stick_to_tail());
 
-        // Consecutive 0-match must not overwrite `was_at_end_before_empty`
+        // Consecutive 0-match must not overwrite `stick_to_tail`
         session.set_query_state("level:errprx");
         let snap_empty2 = session.snapshot_for_search();
         let empty2 = filter_snapshot(
@@ -1257,7 +1245,7 @@ malformed raw stderr line"#
             empty2,
             true,
         ));
-        assert!(!session.is_following_tail());
+        assert!(!session.stick_to_tail());
 
         session.set_query_state("level:error");
         let snap_full = session.snapshot_for_search();
@@ -1293,7 +1281,7 @@ malformed raw stderr line"#
             tail_empty,
             true,
         ));
-        assert!(session.is_following_tail());
+        assert!(session.stick_to_tail());
 
         let mut appended = String::new();
         for i in 3_001..=3_005 {
@@ -1355,7 +1343,7 @@ malformed raw stderr line"#
         // Filter was NOT run synchronously
         assert_eq!(session.filtered_len(), 0);
         assert_eq!(session.filter().query, "service:checkout");
-        assert!(!session.is_following_tail());
+        assert!(!session.stick_to_tail());
 
         let snap = session.snapshot_for_search();
         let indices = filter_snapshot(&snap.entries, &snap.filter, &snap.parsed_query);
@@ -1368,5 +1356,267 @@ malformed raw stderr line"#
         ));
         assert_eq!(session.filtered_len(), 10);
         assert_eq!(session.selected_entry().map(|e| e.line_number), Some(15));
+    }
+
+    #[test]
+    fn randomized_operations_and_appends_preserve_stick_to_tail_invariants() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn gen_range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+        }
+
+        let queries = [
+            "",
+            "level:error",
+            "level:info",
+            "level:nonexistent",
+            "svc:a",
+        ];
+        let make_line = |line_no: usize, rng: &mut XorShift64| -> String {
+            let lvl = match rng.gen_range(3) {
+                0 => "ERROR",
+                1 => "INFO",
+                _ => "WARN",
+            };
+            let svc = if rng.gen_range(2) == 0 { "a" } else { "b" };
+            format!(r#"{{"level":"{lvl}","svc":"{svc}","msg":"line {line_no}"}}"#)
+        };
+
+        for seed in [0x1234_5678_9abc_def0_u64, 0xfedc_ba98_7654_3210, 42, 999] {
+            let mut rng = XorShift64(seed);
+            let mut session = LogSession::new().with_max_entries(40);
+            let mut follow_mode = rng.gen_range(2) == 0;
+            let mut expected_stick = session.stick_to_tail();
+            let mut next_line = 1usize;
+            let mut pending_search: Option<(u64, usize, usize, Vec<usize>)> = None;
+
+            for step in 0..1_200 {
+                let op = rng.gen_range(12);
+                match op {
+                    0 => {
+                        // Toggle follow mode (like pressing `f`).
+                        follow_mode = !follow_mode;
+                        if follow_mode {
+                            session.select_last();
+                            expected_stick = true;
+                        }
+                        if pending_search.is_none()
+                            && follow_mode
+                            && expected_stick
+                            && session.filtered_len() > 0
+                        {
+                            assert_eq!(
+                                session.selected_pos(),
+                                Some(session.filtered_len() - 1),
+                                "seed={seed} step={step}: follow ON must select last"
+                            );
+                        }
+                    }
+                    1 => {
+                        // Select a random visible row (if any).
+                        if session.filtered_len() > 0 {
+                            let pos = rng.gen_range(session.filtered_len());
+                            let res = session.select_pos(pos);
+                            assert_eq!(res, Some(pos));
+                            expected_stick = pos + 1 == session.filtered_len();
+                        }
+                    }
+                    2 => {
+                        if let Some(pos) = session.select_next() {
+                            expected_stick = pos + 1 == session.filtered_len();
+                        }
+                    }
+                    3 => {
+                        if let Some(pos) = session.select_prev() {
+                            expected_stick = pos + 1 == session.filtered_len();
+                        }
+                    }
+                    4 => {
+                        if let Some(pos) = session.select_first() {
+                            expected_stick = pos + 1 == session.filtered_len();
+                        }
+                    }
+                    5 => {
+                        session.select_last();
+                        expected_stick = true;
+                    }
+                    6 => {
+                        // Synchronous filter change (cancels pending search).
+                        pending_search = None;
+                        let q = queries[rng.gen_range(queries.len())];
+                        session.set_query_state(q);
+                        session.rebuild_filtered_with_follow(follow_mode);
+                        if follow_mode && expected_stick && session.filtered_len() > 0 {
+                            assert_eq!(
+                                session.selected_pos(),
+                                Some(session.filtered_len() - 1),
+                                "seed={seed} step={step}: sync filter with stick_to_tail must snap to last"
+                            );
+                        }
+                    }
+                    7 => {
+                        // Start a background search (may overlap with appends/evictions/reloads).
+                        let q = queries[rng.gen_range(queries.len())];
+                        session.set_query_state(q);
+                        let snap = session.snapshot_for_search();
+                        let indices =
+                            filter_snapshot(&snap.entries, &snap.filter, &snap.parsed_query);
+                        pending_search = Some((
+                            snap.generation,
+                            snap.snapshot_base_index,
+                            snap.snapshot_len,
+                            indices,
+                        ));
+                    }
+                    8 => {
+                        // Complete pending background search (if any).
+                        if let Some((generation, base, len, indices)) = pending_search.take() {
+                            let applied = session.apply_background_search_result(
+                                generation,
+                                base,
+                                len,
+                                indices,
+                                follow_mode,
+                            );
+                            if !applied {
+                                // Mirrors LogInspectorView re-running search on generation mismatch.
+                                session.rebuild_filtered_with_follow(follow_mode);
+                            }
+                            if follow_mode && expected_stick && session.filtered_len() > 0 {
+                                assert_eq!(
+                                    session.selected_pos(),
+                                    Some(session.filtered_len() - 1),
+                                    "seed={seed} step={step}: bg search finish with stick_to_tail must snap to last"
+                                );
+                            }
+                        }
+                    }
+                    9 => {
+                        // Append 1..=6 lines (triggers eviction once over max_entries = 40).
+                        let count = 1 + rng.gen_range(6);
+                        let mut buf = String::new();
+                        for _ in 0..count {
+                            buf.push_str(&make_line(next_line, &mut rng));
+                            buf.push('\n');
+                            next_line += 1;
+                        }
+                        let (batch, updated_next) =
+                            parse_jsonl_bytes_from_line(buf.as_bytes(), next_line - count);
+                        next_line = updated_next;
+
+                        let prev_line = session.selected_entry().map(|e| e.line_number);
+                        let defer = pending_search.is_some();
+                        session.append_entries_with_search_state(batch, follow_mode, defer);
+
+                        if !defer {
+                            if follow_mode && expected_stick && session.filtered_len() > 0 {
+                                assert_eq!(
+                                    session.selected_pos(),
+                                    Some(session.filtered_len() - 1),
+                                    "seed={seed} step={step}: append with follow & stick must track last"
+                                );
+                            } else if let Some(prev) = prev_line
+                                && session
+                                    .entries
+                                    .get(0)
+                                    .is_some_and(|first| prev >= first.line_number)
+                            {
+                                assert_eq!(
+                                    session.selected_entry().map(|e| e.line_number),
+                                    Some(prev),
+                                    "seed={seed} step={step}: append without follow/stick must preserve selected line #{prev}"
+                                );
+                            }
+                        }
+                    }
+                    10 => {
+                        // Replace provisional tail and append 1..=2 lines.
+                        let line_base = if session.total_len() > 0 {
+                            next_line - 1
+                        } else {
+                            next_line
+                        };
+                        let count = 1 + rng.gen_range(2);
+                        let mut buf = String::new();
+                        for offset in 0..count {
+                            buf.push_str(&make_line(line_base + offset, &mut rng));
+                            buf.push('\n');
+                        }
+                        let (batch, updated_next) =
+                            parse_jsonl_bytes_from_line(buf.as_bytes(), line_base);
+                        next_line = updated_next;
+                        let defer = pending_search.is_some();
+                        session.replace_last_and_append_with_search_state(
+                            batch,
+                            follow_mode,
+                            defer,
+                        );
+                        if !defer && follow_mode && expected_stick && session.filtered_len() > 0 {
+                            assert_eq!(
+                                session.selected_pos(),
+                                Some(session.filtered_len() - 1),
+                                "seed={seed} step={step}: tail replace with follow & stick must track last"
+                            );
+                        }
+                    }
+                    _ => {
+                        // Full reload / rotation (must NOT alter stick_to_tail).
+                        pending_search = None;
+                        let count = rng.gen_range(25);
+                        let mut buf = String::new();
+                        for i in 1..=count {
+                            buf.push_str(&make_line(i, &mut rng));
+                            buf.push('\n');
+                        }
+                        next_line = count + 1;
+                        session.replace_entries_without_filter(parse_jsonl_str(&buf));
+                        session.rebuild_filtered_with_follow(follow_mode);
+                        if follow_mode && expected_stick && session.filtered_len() > 0 {
+                            assert_eq!(
+                                session.selected_pos(),
+                                Some(session.filtered_len() - 1),
+                                "seed={seed} step={step}: reload with follow & stick must track last"
+                            );
+                        }
+                    }
+                }
+
+                // Core invariant #40: `stick_to_tail` ONLY changes on explicit user operations.
+                assert_eq!(
+                    session.stick_to_tail(),
+                    expected_stick,
+                    "seed={seed} step={step} op={op}: stick_to_tail drifted unexpectedly"
+                );
+                assert_eq!(
+                    session.counts().total(),
+                    session.total_len(),
+                    "seed={seed} step={step}: LevelCounts total mismatch"
+                );
+                if pending_search.is_none() {
+                    assert_eq!(
+                        session.selected_pos().is_some(),
+                        session.filtered_len() > 0,
+                        "seed={seed} step={step}: selected_pos presence mismatch"
+                    );
+                    for pos in 0..session.filtered_len() {
+                        let entry = session.entry_at_filtered_pos(pos).unwrap();
+                        assert!(
+                            session.filter().matches(entry),
+                            "seed={seed} step={step}: filtered entry at pos {pos} does not match filter"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
