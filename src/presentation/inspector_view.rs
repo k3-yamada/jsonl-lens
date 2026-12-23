@@ -1,14 +1,17 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
-    Render, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, actions, div,
+    AnyElement, App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Focusable, KeyBinding, KeyDownEvent, Pixels, Point, Render, ScrollStrategy,
+    SharedString, Task, UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div,
     prelude::*, px, rgb, uniform_list,
 };
 
 use crate::domain::timestamp::format_short_timestamp;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
+use crate::presentation::search_input::SearchInputBuffer;
 use crate::usecase::port::{LogExporter, LogSource};
 use crate::usecase::session::{LogSession, filter_entries};
 
@@ -67,6 +70,7 @@ pub struct LogInspectorView {
     source: Arc<dyn LogSource>,
     exporter: Option<Arc<dyn LogExporter>>,
     session: LogSession,
+    search_input: SearchInputBuffer,
     search_focused: bool,
     loading: bool,
     searching: bool,
@@ -86,6 +90,7 @@ impl LogInspectorView {
             source,
             exporter: None,
             session: LogSession::new(),
+            search_input: SearchInputBuffer::new(),
             search_focused: false,
             loading: true,
             searching: false,
@@ -156,12 +161,16 @@ impl LogInspectorView {
     }
 
     pub fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
+        let query = query.into();
+        self.search_input.set_text(query.clone());
         self.session.set_query_state(query);
         self.schedule_filter_refresh(cx);
     }
 
     pub fn append_field_filter(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
         if let Some(token) = self.session.append_field_filter_state(key, value) {
+            self.search_input
+                .set_text(self.session.filter().query.clone());
             self.status_message = format!("Added filter `{token}`").into();
             self.schedule_filter_refresh(cx);
         } else {
@@ -287,6 +296,7 @@ impl LogInspectorView {
     }
 
     fn on_reset_filters(&mut self, _: &ResetFilters, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.clear();
         self.session.reset_filters_state();
         self.status_message = "Filters cleared".into();
         self.schedule_filter_refresh(cx);
@@ -295,6 +305,12 @@ impl LogInspectorView {
     fn on_toggle_search(&mut self, _: &ToggleSearch, _window: &mut Window, cx: &mut Context<Self>) {
         self.search_focused = true;
         cx.notify();
+    }
+
+    fn sync_search_query_from_input(&mut self, cx: &mut Context<Self>) {
+        self.session
+            .set_query_state(self.search_input.text().to_string());
+        self.schedule_filter_refresh(cx);
     }
 
     fn on_copy_selected(
@@ -388,25 +404,60 @@ impl LogInspectorView {
         if !self.search_focused {
             return;
         }
+        let mods = event.keystroke.modifiers;
+        let primary = mods.platform || mods.control;
+
         match event.keystroke.key.as_str() {
             "escape" | "enter" => {
+                self.search_input.unmark();
                 self.search_focused = false;
                 cx.notify();
             }
-            "backspace" => {
-                self.session.pop_query_char_state();
-                self.schedule_filter_refresh(cx);
-            }
-            _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.alt
-                    && let Some(ch) = &event.keystroke.key_char
-                {
-                    self.session.push_query_str_state(ch);
-                    self.schedule_filter_refresh(cx);
+            "v" if primary => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.search_input.paste_text(&text);
+                    self.sync_search_query_from_input(cx);
                 }
             }
+            "a" if primary => {
+                self.search_input.select_all();
+                cx.notify();
+            }
+            "u" if mods.control => {
+                self.search_input.clear();
+                self.sync_search_query_from_input(cx);
+            }
+            "backspace" if mods.platform => {
+                self.search_input.clear();
+                self.sync_search_query_from_input(cx);
+            }
+            "backspace" => {
+                if self.search_input.backspace() {
+                    self.sync_search_query_from_input(cx);
+                }
+            }
+            "delete" => {
+                if self.search_input.delete() {
+                    self.sync_search_query_from_input(cx);
+                }
+            }
+            "left" => {
+                self.search_input.move_left(mods.shift);
+                cx.notify();
+            }
+            "right" => {
+                self.search_input.move_right(mods.shift);
+                cx.notify();
+            }
+            "home" => {
+                self.search_input.move_home(mods.shift);
+                cx.notify();
+            }
+            "end" => {
+                self.search_input.move_end(mods.shift);
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -518,27 +569,6 @@ impl LogInspectorView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let filter = self.session.filter();
         let counts = self.session.counts();
-        let search_border = if self.search_focused {
-            theme::BLUE
-        } else {
-            theme::BORDER
-        };
-        let search_text = if filter.query.is_empty() {
-            if self.search_focused {
-                "Type query (e.g. service:checkout -status:200) | Esc to exit".to_string()
-            } else {
-                "Press / to filter (supports key:value, \"quotes\", -exclude)...".to_string()
-            }
-        } else if self.search_focused {
-            format!("{}|", filter.query)
-        } else {
-            filter.query.clone()
-        };
-        let search_text_color = if filter.query.is_empty() {
-            theme::TEXT_MUTED
-        } else {
-            theme::TEXT_PRIMARY
-        };
 
         div()
             .flex_shrink_0()
@@ -688,25 +718,98 @@ impl LogInspectorView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("search-box")
-                    .w(px(360.))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(theme::BG_MANTLE))
-                    .border_1()
-                    .border_color(rgb(search_border))
-                    .cursor_text()
-                    .text_xs()
-                    .text_color(rgb(search_text_color))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_focused = true;
-                        cx.notify();
-                    }))
-                    .child(search_text),
-            )
+            .child(self.render_search_box(cx))
+            .into_any_element()
+    }
+
+    fn render_search_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let search_border = if self.search_focused {
+            theme::BLUE
+        } else {
+            theme::BORDER
+        };
+        let is_empty = self.search_input.is_empty();
+        let focus_handle = self.focus_handle.clone();
+        let entity = cx.entity().clone();
+        let search_focused = self.search_focused;
+
+        let content: AnyElement = if is_empty {
+            let placeholder = if self.search_focused {
+                "Type or paste query (Esc to exit)"
+            } else {
+                "Press / to filter (supports key:value, \"quotes\", -exclude)..."
+            };
+            div()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(placeholder)
+                .into_any_element()
+        } else if self.search_focused {
+            let (before, mid, after) = self.search_input.display_parts();
+            div()
+                .flex()
+                .items_center()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .when(!before.is_empty(), |el| el.child(before))
+                .when_some(mid, |el, (segment, is_marked)| {
+                    el.child(
+                        div()
+                            .when(is_marked, |s| {
+                                s.bg(rgb(theme::BG_SURFACE0))
+                                    .border_b_1()
+                                    .border_color(rgb(theme::YELLOW))
+                            })
+                            .when(!is_marked, |s| s.bg(rgb(theme::BLUE_BG)))
+                            .child(segment),
+                    )
+                })
+                .when(
+                    self.search_input.marked_range().is_none()
+                        && self.search_input.selected_range().is_empty(),
+                    |el| el.child(div().text_color(rgb(theme::BLUE)).child("|")),
+                )
+                .when(!after.is_empty(), |el| el.child(after))
+                .into_any_element()
+        } else {
+            div()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(self.search_input.text().to_string())
+                .into_any_element()
+        };
+
+        div()
+            .id("search-box")
+            .relative()
+            .w(px(360.))
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(theme::BG_MANTLE))
+            .border_1()
+            .border_color(rgb(search_border))
+            .cursor_text()
+            .text_xs()
+            .overflow_hidden()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_focused = true;
+                cx.notify();
+            }))
+            .child(content)
+            .when(search_focused, |el| {
+                el.child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus_handle,
+                                ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .into_any_element()
     }
 
@@ -1162,6 +1265,115 @@ impl Focusable for LogInspectorView {
     }
 }
 
+impl EntityInputHandler for LogInspectorView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, adjusted) = self.search_input.text_for_utf16_range(range_utf16);
+        *adjusted_range = Some(adjusted);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if !self.search_focused {
+            return None;
+        }
+        Some(self.search_input.utf16_selection())
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.search_input.marked_utf16_range()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.unmark();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_focused {
+            return;
+        }
+        self.search_input.replace_utf16_range(range_utf16, text);
+        self.sync_search_query_from_input(cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_focused {
+            return;
+        }
+        self.search_input.replace_and_mark_utf16_range(
+            range_utf16,
+            new_text,
+            new_selected_range_utf16,
+        );
+        self.sync_search_query_from_input(cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.search_input.text_length_utf16())
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_input.set_selected_utf16_range(range_utf16);
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.search_input.text_length_utf16())
+    }
+}
+
 impl Render for LogInspectorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1556,5 +1768,76 @@ mod tests {
         assert_eq!(reopened[0].raw_json.as_ref(), original_line);
 
         let _ = std::fs::remove_file(export_path);
+    }
+
+    #[gpui::test]
+    async fn search_supports_clipboard_paste_middle_edit_and_ime_commit(cx: &mut TestAppContext) {
+        use gpui::{ClipboardItem, EntityInputHandler};
+
+        cx.update(register_keybindings);
+
+        let source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_string(
+            r#"{"level":"INFO","order_id":"ord_9f82a","msg":"決済完了"}
+{"level":"ERROR","order_id":"ord_other","msg":"timeout"}"#
+                .to_string(),
+        ));
+        let window = cx
+            .update(|cx| {
+                let source = Arc::clone(&source);
+                cx.open_window(Default::default(), move |window, cx| {
+                    let view = cx.new(|cx| LogInspectorView::new(source, cx));
+                    view.focus_handle(cx).focus(window, cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let view = window.root(&mut cx).unwrap();
+
+        // Enter search mode and paste an order ID containing a newline from clipboard
+        cx.simulate_keystrokes("/");
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "order_id:ord_9f82a\n".to_string(),
+            ));
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "order_id:ord_9f82a "
+        );
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
+
+        // Clear via ctrl-u, type partial text, move cursor left to edit in the middle
+        cx.simulate_keystrokes("ctrl-u");
+        assert_eq!(view.read_with(&cx, |v, _| v.query().to_string()), "");
+        cx.simulate_input("timeut");
+        cx.simulate_keystrokes("left left");
+        cx.simulate_input("o");
+        assert_eq!(view.read_with(&cx, |v, _| v.query().to_string()), "timeout");
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
+
+        // Simulate Japanese IME composition -> commit via EntityInputHandler
+        cx.simulate_keystrokes("ctrl-u");
+        view.update_in(&mut cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "けっさい", None, window, cx);
+        });
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "けっさい"
+        );
+        assert!(view.read_with(&cx, |v, _| v.search_input.marked_range().is_some()));
+
+        view.update_in(&mut cx, |v, window, cx| {
+            v.replace_text_in_range(None, "決済完了", window, cx);
+        });
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.query().to_string()),
+            "決済完了"
+        );
+        assert!(view.read_with(&cx, |v, _| v.search_input.marked_range().is_none()));
+        assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 1);
     }
 }
