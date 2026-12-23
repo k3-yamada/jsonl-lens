@@ -11,7 +11,7 @@
 Maintain Clean Architecture dependency direction (`presentation` / `infra` -> `usecase` -> `domain`):
 
 - `src/domain/`: Pure domain entities, value objects, and parsers. No I/O or GPUI dependencies.
-- `src/usecase/`: Outbound port traits (`LogSource`) and UI-independent application state (`LogSession`).
-- `src/infra/`: Concrete `LogSource` adapters (`FileLogSource`, `StdinLogSource`, `SampleLogSource`).
-- `src/presentation/`: GPUI views, `RenderOnce` components, theme, and keybindings.
-- `src/main.rs`: Composition root for dependency injection.
+- `src/usecase/`: Outbound port traits (`LogSource`, `LogExporter`), chunked storage/snapshots (`storage.rs` — `ChunkedEntries`, `PreparedEntries`, `filter_snapshot`), and UI-independent application state (`LogSession`).
+- `src/infra/`: Concrete adapters (`FileLogSource`, `StreamingStdinSource`, `StdinLogSource`, `SampleLogSource`, `FileLogExporter`).
+- `src/presentation/`: GPUI views (`inspector_view/` — actions, input handler, render panes, tests), `SearchInputBuffer` (IME), `RenderOnce` components, theme, and keybindings.
+- `src/main.rs`: Composition root for CLI parsing and dependency injection.

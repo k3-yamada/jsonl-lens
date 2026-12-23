@@ -19,6 +19,15 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+        Self::Unknown,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Error => "ERROR",
@@ -308,6 +317,17 @@ impl LevelCounts {
         }
     }
 
+    pub fn count(&self, level: LogLevel) -> usize {
+        match level {
+            LogLevel::Error => self.error,
+            LogLevel::Warn => self.warn,
+            LogLevel::Info => self.info,
+            LogLevel::Debug => self.debug,
+            LogLevel::Trace => self.trace,
+            LogLevel::Unknown => self.other,
+        }
+    }
+
     pub fn total(self) -> usize {
         self.error + self.warn + self.info + self.debug + self.trace + self.other
     }
@@ -350,15 +370,30 @@ impl LogFilter {
         if self.only_invalid_json && entry.is_valid_json {
             return false;
         }
-        let level_ok = match entry.level {
+        self.is_level_enabled(entry.level) && parsed_query.matches(entry)
+    }
+
+    pub fn is_level_enabled(&self, level: LogLevel) -> bool {
+        match level {
             LogLevel::Error => self.show_error,
             LogLevel::Warn => self.show_warn,
             LogLevel::Info => self.show_info,
             LogLevel::Debug => self.show_debug,
             LogLevel::Trace => self.show_trace,
             LogLevel::Unknown => self.show_other,
+        }
+    }
+
+    pub fn toggle_level(&mut self, level: LogLevel) {
+        let slot = match level {
+            LogLevel::Error => &mut self.show_error,
+            LogLevel::Warn => &mut self.show_warn,
+            LogLevel::Info => &mut self.show_info,
+            LogLevel::Debug => &mut self.show_debug,
+            LogLevel::Trace => &mut self.show_trace,
+            LogLevel::Unknown => &mut self.show_other,
         };
-        level_ok && parsed_query.matches(entry)
+        *slot = !*slot;
     }
 
     /// Show only the given level, or restore all levels if it is already soloed.
@@ -444,5 +479,14 @@ mod tests {
         // Calling solo on the already-soloed level restores all levels.
         filter.solo_level(LogLevel::Trace);
         assert!(filter.is_default());
+
+        for level in LogLevel::ALL {
+            assert_eq!(counts.count(level), 1);
+            assert!(filter.is_level_enabled(level));
+            filter.toggle_level(level);
+            assert!(!filter.is_level_enabled(level));
+            filter.toggle_level(level);
+            assert!(filter.is_level_enabled(level));
+        }
     }
 }
