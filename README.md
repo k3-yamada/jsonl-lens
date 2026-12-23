@@ -13,6 +13,7 @@ Modern backend services (`tracing`, `pino`, `zap`, `slog`), containers, and AI c
 - **Automatic schema normalization** across common timestamp, level (including `pino` numeric levels `10`–`50`), service/target, and message fields
 - **Malformed JSON isolation** so raw `stderr` lines aren't lost and can be filtered with one key (`5`)
 - **Structured & negation search** supporting multi-term AND queries, `key:value` / `key=value` (e.g. `url=http://x/y`), double-quoted/escaped values and keys (`reason:"out of stock"`, `"k8s:app":web`, `"order created"`), and `-exclude` syntax (e.g. `service:checkout -reason:"out of stock"`), plus click-to-filter on structured fields in the detail pane
+  - Bare `key:` / `key=` without a value is ignored as an incomplete filter while typing; wrap literal text containing `:` or `=` in double quotes (e.g. `"error:"` to match `Error: failed`), and use `key:""` to match explicitly empty values
 - **Keyboard-first workflow** (`j`/`k` navigation, `g`/`G` top/bottom, `1`–`5` filter toggles, `/` search, `0` reset, `c` copy formatted JSON, `r` reload)
 
 ## Architecture (Clean Architecture)

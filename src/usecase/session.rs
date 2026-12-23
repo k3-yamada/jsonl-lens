@@ -1,4 +1,4 @@
-use crate::domain::query::{ParsedQuery, format_field_filter_token};
+use crate::domain::query::{ParsedQuery, close_unclosed_quote, format_field_filter_token};
 use crate::domain::{LevelCounts, LogEntry, LogFilter};
 
 /// Application-layer state machine managing loaded log entries, active filters,
@@ -179,8 +179,8 @@ impl LogSession {
             return None;
         }
         let token = format_field_filter_token(key, value);
-        let existing = self.filter.query.trim();
-        let next = if existing.is_empty() {
+        let existing = close_unclosed_quote(&self.filter.query);
+        let next = if existing.trim().is_empty() {
             token.clone()
         } else {
             format!("{existing} {token}")
@@ -401,5 +401,34 @@ malformed raw stderr line"#
             Some(r#""k8s:app":web"#.to_string())
         );
         assert_eq!(session.append_field_filter("k8s:app", "web"), None);
+    }
+
+    #[test]
+    fn append_field_filter_closes_unclosed_quote_into_separate_conditions() {
+        let mut session = LogSession::from_entries(parse_jsonl_str(
+            r#"{"level":"INFO","service":"checkout","msg":"A"}
+{"level":"INFO","service":"api","msg":"A"}"#,
+        ));
+
+        session.set_query(r#"msg:"A"#);
+        assert_eq!(
+            session.append_field_filter("service", "checkout"),
+            Some("service:checkout".to_string())
+        );
+        assert_eq!(session.filter().query, r#"msg:"A" service:checkout"#);
+        assert_eq!(session.filtered_len(), 1);
+        assert_eq!(
+            session.selected_entry().and_then(|e| e.target.as_deref()),
+            Some("checkout")
+        );
+
+        // Dangling empty quote must not turn into explicit msg:""
+        session.set_query(r#"msg:""#);
+        assert_eq!(
+            session.append_field_filter("service", "checkout"),
+            Some("service:checkout".to_string())
+        );
+        assert_eq!(session.filter().query, "msg: service:checkout");
+        assert_eq!(session.filtered_len(), 1);
     }
 }
