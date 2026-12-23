@@ -9,7 +9,7 @@ use gpui_platform::application;
 use jsonl_lens::infra::file_exporter::FileLogExporter;
 use jsonl_lens::infra::file_source::FileLogSource;
 use jsonl_lens::infra::sample_source::SampleLogSource;
-use jsonl_lens::infra::stdin_source::StdinLogSource;
+use jsonl_lens::infra::stdin_source::StreamingStdinSource;
 use jsonl_lens::presentation::inspector_view::{LogInspectorView, register_keybindings};
 use jsonl_lens::usecase::port::{LogExporter, LogSource};
 
@@ -19,13 +19,13 @@ fn resolve_log_source() -> Arc<dyn LogSource> {
             return Arc::new(SampleLogSource);
         }
         if arg == "-" {
-            return Arc::new(StdinLogSource::read_from_stdin());
+            return Arc::new(StreamingStdinSource::spawn_stdin());
         }
         return Arc::new(FileLogSource::new(PathBuf::from(arg)));
     }
 
     if !std::io::stdin().is_terminal() {
-        return Arc::new(StdinLogSource::read_from_stdin());
+        return Arc::new(StreamingStdinSource::spawn_stdin());
     }
 
     Arc::new(SampleLogSource)

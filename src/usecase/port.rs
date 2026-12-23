@@ -1,13 +1,47 @@
+use std::sync::mpsc::Receiver;
+
 use crate::domain::LogEntry;
 
+/// Incremental or full update emitted by streaming / tailed log sources.
+#[derive(Debug)]
+pub enum LogUpdate {
+    /// Replace all loaded entries (initial load, reload, or file truncation/rotation).
+    Replace(Vec<LogEntry>),
+    /// Append newly arrived entries incrementally.
+    Append(Vec<LogEntry>),
+    /// Surface an I/O error in the UI without falling back to sample data.
+    Error(String),
+}
+
 /// Outbound port for loading structured log entries from any source
-/// (local file, built-in sample, stdin, etc.).
+/// (local file, built-in sample, streaming stdin, etc.).
 pub trait LogSource: Send + Sync + 'static {
     /// Human-readable source label shown in the UI header.
     fn label(&self) -> String;
 
-    /// Load and parse log entries from the underlying source.
+    /// Load and parse all currently available log entries.
     fn load_entries(&self) -> Result<Vec<LogEntry>, String>;
+
+    /// Whether this source delivers entries incrementally via `start_stream`
+    /// (e.g. piped `stdin`), allowing the window to open immediately.
+    fn is_streaming(&self) -> bool {
+        false
+    }
+
+    /// Whether this source supports toggling live file tailing (`tail -f`).
+    fn supports_follow(&self) -> bool {
+        false
+    }
+
+    /// Start a background streaming receiver if `is_streaming()` is true.
+    fn start_stream(&self) -> Option<Receiver<LogUpdate>> {
+        None
+    }
+
+    /// Poll for incremental updates (appends or truncation/rotation) when following.
+    fn poll_follow(&self) -> Result<Option<LogUpdate>, String> {
+        Ok(None)
+    }
 }
 
 /// Outbound port for exporting filtered raw JSONL lines to external storage.
