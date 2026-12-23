@@ -294,6 +294,20 @@ impl LevelCounts {
         }
     }
 
+    pub fn remove_entry(&mut self, entry: &LogEntry) {
+        match entry.level {
+            LogLevel::Error => self.error = self.error.saturating_sub(1),
+            LogLevel::Warn => self.warn = self.warn.saturating_sub(1),
+            LogLevel::Info => self.info = self.info.saturating_sub(1),
+            LogLevel::Debug => self.debug = self.debug.saturating_sub(1),
+            LogLevel::Trace => self.trace = self.trace.saturating_sub(1),
+            LogLevel::Unknown => self.other = self.other.saturating_sub(1),
+        }
+        if !entry.is_valid_json {
+            self.invalid_json = self.invalid_json.saturating_sub(1);
+        }
+    }
+
     pub fn total(self) -> usize {
         self.error + self.warn + self.info + self.debug + self.trace + self.other
     }

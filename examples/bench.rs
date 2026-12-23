@@ -89,4 +89,43 @@ fn main() {
             session.filtered_len()
         );
     }
+
+    session.reset_filters();
+    let batch_bytes = generate_synthetic_jsonl(20);
+    let batch_normal = parse_jsonl_bytes(&batch_bytes);
+    let t0 = Instant::now();
+    session.append_entries(batch_normal, true);
+    println!(
+        "Append 20 lines (normal): {:.3}ms",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Hold a background search snapshot while appending 20 lines
+    let _snap = session.snapshot_for_search();
+    let batch_overlap = parse_jsonl_bytes(&batch_bytes);
+    let t1 = Instant::now();
+    session.append_entries_with_search_state(batch_overlap, true, true);
+    println!(
+        "Append 20 lines (overlapping background search): {:.3}ms",
+        t1.elapsed().as_secs_f64() * 1000.0
+    );
+    drop(_snap);
+
+    // Trigger cap eviction at current size (evict_slack = 4,096 for large caps)
+    let cap = session.total_len();
+    let mut capped = LogSession::new().with_max_entries(cap);
+    capped.replace_entries(parse_jsonl_bytes(&generate_synthetic_jsonl(cap)));
+    let slack = if cap >= 4_096 { 4_096 } else { 0 };
+    if slack > 0 {
+        capped.append_entries(parse_jsonl_bytes(&generate_synthetic_jsonl(slack)), true);
+    }
+    let batch_evict = parse_jsonl_bytes(&batch_bytes);
+    let t2 = Instant::now();
+    capped.append_entries(batch_evict, true);
+    println!(
+        "Append 20 lines (triggering cap eviction of ~{} lines): {:.3}ms (dropped {})",
+        slack + 20,
+        t2.elapsed().as_secs_f64() * 1000.0,
+        capped.dropped_count()
+    );
 }

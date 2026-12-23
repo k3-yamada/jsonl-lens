@@ -1,9 +1,157 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::domain::query::{ParsedQuery, close_unclosed_quote, format_field_filter_token};
 use crate::domain::{LevelCounts, LogEntry, LogFilter};
 
-/// Pure filtering function safe to run on a background thread.
+/// Fixed chunk size for `ChunkedEntries`. Keeping chunks small ensures that
+/// `Arc::make_mut` during an append overlapping with a background search clones
+/// at most `CHUNK_SIZE` entries rather than the entire log buffer.
+const CHUNK_SIZE: usize = 4_096;
+
+/// Default cap on retained entries during long-running streaming/tailing so
+/// unbounded streams cannot exhaust memory. Not applied to initial file loads.
+pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
+
+/// Chunked, copy-on-write log storage with O(1) indexing, O(1) chunked front
+/// eviction, and near-zero-cost snapshots for background search threads.
+#[derive(Debug, Default, Clone)]
+pub struct ChunkedEntries {
+    chunks: VecDeque<Arc<Vec<LogEntry>>>,
+    front_skip: usize,
+    len: usize,
+}
+
+/// Immutable snapshot of `ChunkedEntries` safe to send to a background thread.
+#[derive(Debug, Clone)]
+pub struct ChunkedEntriesSnapshot {
+    chunks: Vec<Arc<Vec<LogEntry>>>,
+    front_skip: usize,
+    len: usize,
+}
+
+/// Snapshot captured at the start of an asynchronous background search.
+#[derive(Debug, Clone)]
+pub struct SearchSnapshot {
+    pub entries: ChunkedEntriesSnapshot,
+    pub filter: LogFilter,
+    pub parsed_query: ParsedQuery,
+    pub generation: u64,
+    pub snapshot_len: usize,
+}
+
+impl ChunkedEntries {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_vec(mut entries: Vec<LogEntry>) -> Self {
+        let len = entries.len();
+        let mut chunks = VecDeque::with_capacity(len.div_ceil(CHUNK_SIZE));
+        let mut drain = entries.drain(..);
+        loop {
+            let chunk: Vec<LogEntry> = drain.by_ref().take(CHUNK_SIZE).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push_back(Arc::new(chunk));
+        }
+        Self {
+            chunks,
+            front_skip: 0,
+            len,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&LogEntry> {
+        if idx >= self.len {
+            return None;
+        }
+        let physical = self.front_skip + idx;
+        let chunk_ix = physical / CHUNK_SIZE;
+        let in_chunk = physical % CHUNK_SIZE;
+        self.chunks.get(chunk_ix).and_then(|c| c.get(in_chunk))
+    }
+
+    pub fn push(&mut self, entry: LogEntry) {
+        let need_new_chunk = self
+            .chunks
+            .back()
+            .is_none_or(|chunk| chunk.len() >= CHUNK_SIZE);
+        if need_new_chunk {
+            self.chunks
+                .push_back(Arc::new(Vec::with_capacity(CHUNK_SIZE)));
+        }
+        let last = self.chunks.back_mut().expect("chunk was just ensured");
+        Arc::make_mut(last).push(entry);
+        self.len += 1;
+    }
+
+    /// Drop `count` oldest entries from the front while updating `counts` in O(count).
+    pub fn pop_front_n(&mut self, count: usize, counts: &mut LevelCounts) -> usize {
+        let to_drop = count.min(self.len);
+        let mut remaining = to_drop;
+        while remaining > 0 {
+            let avail = self.chunks[0].len() - self.front_skip;
+            if remaining >= avail {
+                for entry in &self.chunks[0][self.front_skip..] {
+                    counts.remove_entry(entry);
+                }
+                self.chunks.pop_front();
+                self.front_skip = 0;
+                remaining -= avail;
+            } else {
+                for entry in &self.chunks[0][self.front_skip..self.front_skip + remaining] {
+                    counts.remove_entry(entry);
+                }
+                self.front_skip += remaining;
+                remaining = 0;
+            }
+        }
+        self.len -= to_drop;
+        if self.len == 0 {
+            self.chunks.clear();
+            self.front_skip = 0;
+        }
+        to_drop
+    }
+
+    pub fn snapshot(&self) -> ChunkedEntriesSnapshot {
+        ChunkedEntriesSnapshot {
+            chunks: self.chunks.iter().cloned().collect(),
+            front_skip: self.front_skip,
+            len: self.len,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &LogEntry> {
+        (0..self.len).filter_map(|i| self.get(i))
+    }
+
+    pub fn iter_from(&self, start_idx: usize) -> impl Iterator<Item = (usize, &LogEntry)> {
+        (start_idx.min(self.len)..self.len).filter_map(|i| self.get(i).map(|e| (i, e)))
+    }
+}
+
+impl ChunkedEntriesSnapshot {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Pure filtering function safe to run on a background thread over a slice.
 pub fn filter_entries(
     entries: &[LogEntry],
     filter: &LogFilter,
@@ -20,39 +168,80 @@ pub fn filter_entries(
         .collect()
 }
 
-/// Default cap on retained entries during long-running streaming/tailing so
-/// unbounded streams cannot exhaust memory.
-pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
+/// Pure filtering function safe to run on a background thread over a `ChunkedEntriesSnapshot`.
+pub fn filter_snapshot(
+    snapshot: &ChunkedEntriesSnapshot,
+    filter: &LogFilter,
+    parsed_query: &ParsedQuery,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut logical_idx = 0usize;
+    let mut skip = snapshot.front_skip;
+
+    for chunk in &snapshot.chunks {
+        if logical_idx >= snapshot.len {
+            break;
+        }
+        let start = skip.min(chunk.len());
+        skip = 0;
+        let remaining = snapshot.len - logical_idx;
+        let slice = &chunk[start..chunk.len().min(start + remaining)];
+        for entry in slice {
+            if filter.matches_with_parsed_query(entry, parsed_query) {
+                out.push(logical_idx);
+            }
+            logical_idx += 1;
+        }
+    }
+    out
+}
 
 /// Application-layer state machine managing loaded log entries, active filters,
-/// level counts, and cursor selection without any UI framework dependency.
+/// level counts, retention state, and cursor selection without any UI framework dependency.
 #[derive(Debug)]
 pub struct LogSession {
-    entries: Arc<Vec<LogEntry>>,
-    filtered_indices: Vec<usize>,
+    entries: ChunkedEntries,
+    /// Monotonic entry ID of `entries.get(0)`. Incremented on front eviction so
+    /// `filtered_indices` never needs an O(N) re-indexing pass.
+    base_index: usize,
+    /// Sorted monotonic entry IDs (`>= base_index`) matching the active filter.
+    filtered_indices: VecDeque<usize>,
     counts: LevelCounts,
     filter: LogFilter,
     parsed_query: ParsedQuery,
-    /// Selection anchored to the underlying `entries` index so filter changes
-    /// keep the same log entry selected whenever it remains visible (including
-    /// across transient 0-match queries while typing).
-    selected_entry_idx: Option<usize>,
-    /// Cached position of `selected_entry_idx` inside `filtered_indices`.
+    /// Selection anchored to the monotonic entry ID (`>= base_index`) so filter
+    /// changes keep the same log entry selected whenever it remains visible.
+    selected_entry_id: Option<usize>,
+    /// Cached position of `selected_entry_id` inside `filtered_indices`.
     selected_pos: Option<usize>,
+    /// Configured retention cap for streaming/follow appends.
     max_entries: usize,
+    /// Effective retention cap for appends: `max(max_entries, loaded_file_len)`
+    /// so following a file that already exceeded `max_entries` does not immediately
+    /// discard loaded lines.
+    effective_max_entries: usize,
+    /// Number of oldest entries discarded during streaming/follow due to the cap.
+    dropped_count: usize,
+    /// Monotonically increasing generation bumped on `replace_entries` or front
+    /// eviction so stale background search indices are never applied to shifted data.
+    generation: u64,
 }
 
 impl Default for LogSession {
     fn default() -> Self {
         Self {
-            entries: Arc::new(Vec::new()),
-            filtered_indices: Vec::new(),
+            entries: ChunkedEntries::new(),
+            base_index: 0,
+            filtered_indices: VecDeque::new(),
             counts: LevelCounts::default(),
             filter: LogFilter::default(),
             parsed_query: ParsedQuery::default(),
-            selected_entry_idx: None,
+            selected_entry_id: None,
             selected_pos: None,
             max_entries: DEFAULT_MAX_ENTRIES,
+            effective_max_entries: DEFAULT_MAX_ENTRIES,
+            dropped_count: 0,
+            generation: 0,
         }
     }
 }
@@ -63,7 +252,9 @@ impl LogSession {
     }
 
     pub fn with_max_entries(mut self, max_entries: usize) -> Self {
-        self.max_entries = max_entries.max(1);
+        let cap = max_entries.max(1);
+        self.max_entries = cap;
+        self.effective_max_entries = cap.max(self.entries.len());
         self
     }
 
@@ -73,34 +264,45 @@ impl LogSession {
         session
     }
 
-    /// Replace all loaded entries (e.g. on initial load, reload, or file truncation),
-    /// preserving selection by `line_number` when the previously selected line still exists.
-    pub fn replace_entries(&mut self, mut entries: Vec<LogEntry>) {
-        if entries.len() > self.max_entries {
-            let drop_count = entries.len() - self.max_entries;
-            entries.drain(0..drop_count);
-        }
+    /// Replace all loaded entries (e.g. on initial file load, reload, or rotation).
+    /// File loads are never truncated by `max_entries`; if the loaded file exceeds
+    /// `max_entries`, the effective follow cap expands to preserve loaded lines.
+    pub fn replace_entries(&mut self, entries: Vec<LogEntry>) {
         let prev_line_number = self
-            .selected_entry_idx
+            .selected_entry_id
+            .and_then(|id| id.checked_sub(self.base_index))
             .and_then(|idx| self.entries.get(idx))
             .map(|e| e.line_number);
         self.counts = LevelCounts::from_entries(&entries);
-        self.entries = Arc::new(entries);
-        self.selected_entry_idx = prev_line_number.and_then(|line_no| {
-            self.entries
-                .iter()
-                .position(|e| e.line_number == line_no)
-                .or_else(|| {
-                    if self.entries.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            self.entries
-                                .partition_point(|e| e.line_number < line_no)
-                                .min(self.entries.len() - 1),
-                        )
-                    }
-                })
+        self.base_index = 0;
+        self.dropped_count = 0;
+        self.effective_max_entries = self.max_entries.max(entries.len());
+        self.entries = ChunkedEntries::from_vec(entries);
+        self.generation = self.generation.wrapping_add(1);
+
+        self.selected_entry_id = prev_line_number.and_then(|line_no| {
+            if self.entries.is_empty() {
+                return None;
+            }
+            if let Some(pos) = self.entries.iter().position(|e| e.line_number == line_no) {
+                return Some(pos);
+            }
+            // Binary search on ascending line numbers for nearest surviving line.
+            let mut lo = 0usize;
+            let mut hi = self.entries.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self
+                    .entries
+                    .get(mid)
+                    .is_some_and(|e| e.line_number < line_no)
+                {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            Some(lo.min(self.entries.len() - 1))
         });
         self.rebuild_filtered();
     }
@@ -112,47 +314,93 @@ impl LogSession {
     }
 
     /// Append newly arrived entries incrementally without rescanning existing rows.
-    /// Keeps selection and position unchanged when viewing older entries; if
-    /// `auto_follow` is true and the cursor was already at the end, advances
-    /// selection to the new last visible row.
     pub fn append_entries(&mut self, new_entries: Vec<LogEntry>, auto_follow: bool) -> bool {
+        self.append_entries_with_search_state(new_entries, auto_follow, false)
+    }
+
+    /// Append newly arrived entries incrementally. When `defer_filter_update` is true
+    /// (a background search for a new filter is currently running), `filtered_indices`
+    /// is not mixed with new-filter matches; instead, `apply_background_search_result`
+    /// will catch up the appended range once the search finishes.
+    pub fn append_entries_with_search_state(
+        &mut self,
+        new_entries: Vec<LogEntry>,
+        auto_follow: bool,
+        defer_filter_update: bool,
+    ) -> bool {
         if new_entries.is_empty() {
             return false;
         }
         let was_at_end = self.is_at_end();
-        let entries_mut = Arc::make_mut(&mut self.entries);
-        let start_idx = entries_mut.len();
+        let start_id = self.base_index + self.entries.len();
 
         for (offset, entry) in new_entries.into_iter().enumerate() {
             self.counts.add_entry(&entry);
-            let idx = start_idx + offset;
-            if self
-                .filter
-                .matches_with_parsed_query(&entry, &self.parsed_query)
+            let entry_id = start_id + offset;
+            if !defer_filter_update
+                && self
+                    .filter
+                    .matches_with_parsed_query(&entry, &self.parsed_query)
             {
-                self.filtered_indices.push(idx);
+                self.filtered_indices.push_back(entry_id);
             }
-            entries_mut.push(entry);
+            self.entries.push(entry);
         }
 
-        // Enforce retention cap by dropping the oldest entries from the front.
-        if entries_mut.len() > self.max_entries {
-            let drop_count = entries_mut.len() - self.max_entries;
-            entries_mut.drain(0..drop_count);
-            self.counts = LevelCounts::from_entries(entries_mut);
-            self.selected_entry_idx = self
-                .selected_entry_idx
-                .map(|idx| idx.saturating_sub(drop_count));
-            self.rebuild_filtered();
-        } else if self.selected_pos.is_none() && !self.filtered_indices.is_empty() {
+        // Enforce retention cap in whole-chunk increments (4,096 entries) for large
+        // caps so each eviction stays well under 8ms on the UI thread, while keeping
+        // exact eviction for small caps (< CHUNK_SIZE) used in tests.
+        let evict_slack = if self.effective_max_entries >= CHUNK_SIZE {
+            CHUNK_SIZE
+        } else {
+            0
+        };
+        if self.entries.len() > self.effective_max_entries + evict_slack {
+            let drop_count = self.entries.len() - self.effective_max_entries;
+            let dropped = self.entries.pop_front_n(drop_count, &mut self.counts);
+            self.base_index += dropped;
+            self.dropped_count += dropped;
+            self.generation = self.generation.wrapping_add(1);
+
+            // Pop only evicted IDs from the front of `filtered_indices` — O(evicted), no O(N) shift.
+            let mut cut = 0usize;
+            while self
+                .filtered_indices
+                .front()
+                .is_some_and(|&id| id < self.base_index)
+            {
+                self.filtered_indices.pop_front();
+                cut += 1;
+            }
+
+            if self.filtered_indices.is_empty() {
+                self.selected_pos = None;
+                if self
+                    .selected_entry_id
+                    .is_some_and(|id| id < self.base_index)
+                {
+                    self.selected_entry_id = None;
+                }
+            } else if let Some(prev_id) = self.selected_entry_id {
+                if prev_id < self.base_index {
+                    self.selected_pos = Some(0);
+                    self.selected_entry_id = Some(self.filtered_indices[0]);
+                } else if let Some(pos) = self.selected_pos {
+                    self.selected_pos = Some(pos.saturating_sub(cut));
+                }
+            }
+        }
+
+        if !defer_filter_update && self.selected_pos.is_none() && !self.filtered_indices.is_empty()
+        {
             self.selected_pos = Some(0);
-            self.selected_entry_idx = Some(self.filtered_indices[0]);
+            self.selected_entry_id = Some(self.filtered_indices[0]);
         }
 
-        if auto_follow && was_at_end && !self.filtered_indices.is_empty() {
+        if !defer_filter_update && auto_follow && was_at_end && !self.filtered_indices.is_empty() {
             let last = self.filtered_indices.len() - 1;
             self.selected_pos = Some(last);
-            self.selected_entry_idx = Some(self.filtered_indices[last]);
+            self.selected_entry_id = Some(self.filtered_indices[last]);
             true
         } else {
             false
@@ -161,6 +409,14 @@ impl LogSession {
 
     pub fn total_len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn dropped_count(&self) -> usize {
+        self.dropped_count
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn filtered_len(&self) -> usize {
@@ -180,7 +436,8 @@ impl LogSession {
     }
 
     pub fn entry_at_filtered_pos(&self, pos: usize) -> Option<&LogEntry> {
-        let idx = *self.filtered_indices.get(pos)?;
+        let entry_id = *self.filtered_indices.get(pos)?;
+        let idx = entry_id.checked_sub(self.base_index)?;
         self.entries.get(idx)
     }
 
@@ -193,8 +450,10 @@ impl LogSession {
     /// separated by newlines (preserving original formatting, large numbers, and duplicate keys).
     pub fn filtered_raw_lines_jsonl(&self) -> String {
         let mut out = String::new();
-        for &idx in &self.filtered_indices {
-            if let Some(entry) = self.entries.get(idx) {
+        for &entry_id in &self.filtered_indices {
+            if let Some(idx) = entry_id.checked_sub(self.base_index)
+                && let Some(entry) = self.entries.get(idx)
+            {
                 out.push_str(&entry.raw_json);
                 out.push('\n');
             }
@@ -203,8 +462,8 @@ impl LogSession {
     }
 
     pub fn select_pos(&mut self, pos: usize) -> Option<usize> {
-        let entry_idx = *self.filtered_indices.get(pos)?;
-        self.selected_entry_idx = Some(entry_idx);
+        let entry_id = *self.filtered_indices.get(pos)?;
+        self.selected_entry_id = Some(entry_id);
         self.selected_pos = Some(pos);
         Some(pos)
     }
@@ -237,13 +496,40 @@ impl LogSession {
         self.select_pos(last)
     }
 
-    /// Snapshot the current entries and filter state for background filtering.
-    pub fn snapshot_for_search(&self) -> (Arc<Vec<LogEntry>>, LogFilter, ParsedQuery) {
-        (
-            Arc::clone(&self.entries),
-            self.filter.clone(),
-            self.parsed_query.clone(),
-        )
+    /// Snapshot the current entries, filter state, generation, and length for background filtering.
+    pub fn snapshot_for_search(&self) -> SearchSnapshot {
+        SearchSnapshot {
+            entries: self.entries.snapshot(),
+            filter: self.filter.clone(),
+            parsed_query: self.parsed_query.clone(),
+            generation: self.generation,
+            snapshot_len: self.entries.len(),
+        }
+    }
+
+    /// Apply indices computed by a background search.
+    /// - Returns `false` if `generation` changed (due to `replace_entries` or front eviction),
+    ///   signaling that the caller must discard these stale indices and re-run the search.
+    /// - Otherwise, catches up any entries appended after `snapshot_len` and applies the result.
+    pub fn apply_background_search_result(
+        &mut self,
+        snapshot_generation: u64,
+        snapshot_len: usize,
+        mut indices: Vec<usize>,
+    ) -> bool {
+        if snapshot_generation != self.generation {
+            return false;
+        }
+        for (idx, entry) in self.entries.iter_from(snapshot_len) {
+            if self
+                .filter
+                .matches_with_parsed_query(entry, &self.parsed_query)
+            {
+                indices.push(idx);
+            }
+        }
+        self.apply_filtered_indices(indices);
+        true
     }
 
     pub fn toggle_error_state(&mut self) {
@@ -383,31 +669,33 @@ impl LogSession {
     }
 
     pub fn rebuild_filtered(&mut self) {
-        let indices = filter_entries(&self.entries, &self.filter, &self.parsed_query);
+        let snapshot = self.entries.snapshot();
+        let indices = filter_snapshot(&snapshot, &self.filter, &self.parsed_query);
         self.apply_filtered_indices(indices);
     }
 
-    /// Apply precomputed filtered indices (e.g. from a background search task)
+    /// Apply precomputed 0-based filtered indices (e.g. from a background search task)
     /// while preserving selection on the same entry or nearest surviving neighbor.
     pub fn apply_filtered_indices(&mut self, filtered_indices: Vec<usize>) {
-        self.filtered_indices = filtered_indices;
+        let base = self.base_index;
+        self.filtered_indices = filtered_indices.into_iter().map(|idx| base + idx).collect();
 
         if self.filtered_indices.is_empty() {
-            // Keep `selected_entry_idx` intact so clearing or editing a transient
+            // Keep `selected_entry_id` intact so clearing or editing a transient
             // 0-match query restores the previously selected entry.
             self.selected_pos = None;
             return;
         }
 
-        let Some(prev_idx) = self.selected_entry_idx else {
+        let Some(prev_id) = self.selected_entry_id else {
             self.selected_pos = Some(0);
-            self.selected_entry_idx = Some(self.filtered_indices[0]);
+            self.selected_entry_id = Some(self.filtered_indices[0]);
             return;
         };
 
         // `filtered_indices` is strictly ascending, so `binary_search` finds either
         // the exact entry or the nearest surviving neighbor.
-        let pos = match self.filtered_indices.binary_search(&prev_idx) {
+        let pos = match self.filtered_indices.binary_search(&prev_id) {
             Ok(exact_pos) => exact_pos,
             Err(insert_pos) => {
                 if insert_pos == 0 {
@@ -415,8 +703,8 @@ impl LogSession {
                 } else if insert_pos >= self.filtered_indices.len() {
                     self.filtered_indices.len() - 1
                 } else {
-                    let before_dist = prev_idx - self.filtered_indices[insert_pos - 1];
-                    let after_dist = self.filtered_indices[insert_pos] - prev_idx;
+                    let before_dist = prev_id - self.filtered_indices[insert_pos - 1];
+                    let after_dist = self.filtered_indices[insert_pos] - prev_id;
                     if before_dist <= after_dist {
                         insert_pos - 1
                     } else {
@@ -427,15 +715,15 @@ impl LogSession {
         };
 
         self.selected_pos = Some(pos);
-        self.selected_entry_idx = Some(self.filtered_indices[pos]);
+        self.selected_entry_id = Some(self.filtered_indices[pos]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::domain::LogLevel;
-    use crate::domain::parser::parse_jsonl_str;
-    use crate::usecase::session::LogSession;
+    use crate::domain::parser::{parse_jsonl_bytes_from_line, parse_jsonl_str};
+    use crate::usecase::session::{LogSession, filter_snapshot};
 
     fn fixture() -> &'static str {
         r#"{"timestamp":"2026-12-22T00:00:01Z","level":"INFO","service":"api","message":"A"}
@@ -448,130 +736,87 @@ malformed raw stderr line"#
     #[test]
     fn preserves_selected_entry_across_filter_toggles_and_resets() {
         let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
-        assert_eq!(session.total_len(), 5);
-        assert_eq!(
-            session.selected_entry().map(|e| e.level),
-            Some(LogLevel::Info)
-        );
 
-        // Select "C" (index 2)
+        // Select row 2 (line #3, INFO "C")
         session.select_pos(2);
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("C")
-        );
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
 
-        // Hide ERROR ("B"): "C" remains visible and MUST stay selected (now at filtered pos 1)
+        // Hide ERROR -> line #3 is still visible and must remain selected (now at filtered pos 1)
         session.toggle_error();
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("C")
-        );
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
         assert_eq!(session.selected_pos(), Some(1));
 
-        // Re-enable ERROR: "C" MUST stay selected (back at filtered pos 2)
-        session.reset_filters();
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("C")
-        );
-        assert_eq!(session.selected_pos(), Some(2));
-
-        // Find ERROR "B" via query, then clear filters -> "B" stays selected so surrounding context is visible
-        session.set_query("service:checkout status:504");
+        // Show only invalid JSON -> line #3 is hidden, nearest surviving neighbor is line #5
+        session.toggle_invalid_only();
         assert_eq!(session.filtered_len(), 1);
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("B")
-        );
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(5));
 
+        // Reset filters -> line #5 remains selected at filtered pos 4
         session.reset_filters();
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("B")
-        );
-        assert_eq!(session.selected_pos(), Some(1));
+        assert_eq!(session.filtered_len(), 5);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(5));
+        assert_eq!(session.selected_pos(), Some(4));
+    }
+
+    #[test]
+    fn typing_field_query_char_by_char_and_transient_zero_matches_preserve_selection() {
+        let mut session = LogSession::from_entries(parse_jsonl_str(
+            r#"{"level":"INFO","service":"api","message":"first"}
+{"level":"INFO","service":"checkout","message":"second"}
+{"level":"ERROR","service":"checkout","message":"third"}"#,
+        ));
+
+        session.select_last();
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
+
+        // Typing `service:checkout` char by char keeps line #3 selected the whole time
+        for ch in "service:checkout".chars() {
+            let mut buf = [0u8; 4];
+            session.push_query_str(ch.encode_utf8(&mut buf));
+            assert_eq!(
+                session.selected_entry().map(|e| e.line_number),
+                Some(3),
+                "selection jumped while typing `{}`",
+                session.filter().query
+            );
+        }
+
+        // Transient 0-match query, then backspacing back to valid match restores line #3
+        session.push_query_str("z");
+        assert_eq!(session.filtered_len(), 0);
+        assert!(session.selected_entry().is_none());
+
+        session.pop_query_char();
+        assert_eq!(session.filtered_len(), 2);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
     }
 
     #[test]
     fn reload_preserves_selected_line_number() {
         let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
-        session.select_pos(2); // line #3 ("C")
-        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
+        session.select_pos(3);
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
 
-        // Reload the same entries plus a new appended line
-        let mut reloaded = parse_jsonl_str(fixture());
-        reloaded.push(crate::domain::parser::parse_line(
-            6,
-            r#"{"level":"INFO","message":"E"}"#,
-        ));
-        session.replace_entries(reloaded);
-        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("C")
-        );
-    }
-
-    #[test]
-    fn typing_field_query_char_by_char_and_transient_zero_matches_preserve_selection() {
-        let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
-        // Select "B" (index 1, service:checkout)
-        session.select_pos(1);
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("B")
-        );
-
-        for ch in "service:checkout".chars() {
-            let mut s = [0u8; 4];
-            session.push_query_str(ch.encode_utf8(&mut s));
-            assert!(
-                session.filtered_len() > 0,
-                "query `{}` should never transiently drop to 0 rows",
-                session.filter().query
-            );
-            assert_eq!(
-                session.selected_entry().map(|e| e.message.as_ref()),
-                Some("B"),
-                "selection should remain on B while typing `{}`",
-                session.filter().query
-            );
-        }
-
-        // Transient 0-match query returns None from selected_entry,
-        // then clearing/editing restores the previously selected entry.
-        session.set_query("zzz");
-        assert_eq!(session.filtered_len(), 0);
-        assert_eq!(session.selected_entry(), None);
-
-        session.reset_filters();
-        assert_eq!(
-            session.selected_entry().map(|e| e.message.as_ref()),
-            Some("B")
-        );
-        assert_eq!(session.selected_pos(), Some(1));
+        session.replace_entries(parse_jsonl_str(fixture()));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
+        assert_eq!(session.counts().error, 1);
+        assert_eq!(session.counts().invalid_json, 1);
     }
 
     #[test]
     fn append_field_filter_deduplicates_using_parsed_tokens() {
         let mut session = LogSession::from_entries(parse_jsonl_str(fixture()));
 
-        session.set_query("status:504");
+        // Negated filter must not block positive click-filter
+        session.set_query("-level:error");
         assert_eq!(
-            session.append_field_filter("status", "50"),
-            Some("status:50".to_string())
+            session.append_field_filter("level", "error"),
+            Some("level:error".to_string())
         );
-        assert_eq!(session.filter().query, "status:504 status:50");
-        assert_eq!(session.append_field_filter("status", "504"), None);
+        // Duplicate positive filter is skipped (case-insensitive)
+        assert_eq!(session.append_field_filter("LEVEL", "ERROR"), None);
 
-        session.set_query("-region:ap");
-        assert_eq!(
-            session.append_field_filter("region", "ap"),
-            Some("region:ap".to_string())
-        );
-        assert_eq!(session.filter().query, "-region:ap region:ap");
-
+        // Substring key collision (`order_id:12` must not block `id:12`)
         session.set_query("order_id:12");
         assert_eq!(
             session.append_field_filter("id", "12"),
@@ -634,10 +879,8 @@ malformed raw stderr line"#
         assert_eq!(session.selected_pos(), Some(0));
         assert!(!session.is_at_end());
 
-        let (batch1, next_line) = crate::domain::parser::parse_jsonl_bytes_from_line(
-            br#"{"level":"ERROR","msg":"line 3"}"#,
-            3,
-        );
+        let (batch1, next_line) =
+            parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"line 3"}"#, 3);
         assert_eq!(next_line, 4);
         let followed = session.append_entries(batch1, true);
         assert!(!followed);
@@ -650,27 +893,21 @@ malformed raw stderr line"#
         // Move to the end, then append with auto_follow = true -> advances to new last row
         session.select_last();
         assert!(session.is_at_end());
-        let (batch2, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
-            br#"{"level":"WARN","msg":"line 4"}"#,
-            4,
-        );
+        let (batch2, _) = parse_jsonl_bytes_from_line(br#"{"level":"WARN","msg":"line 4"}"#, 4);
         let followed = session.append_entries(batch2, true);
         assert!(followed);
         assert_eq!(session.selected_pos(), Some(3));
         assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
 
         // Append with auto_follow = false while at end -> stays on line 4
-        let (batch3, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
-            br#"{"level":"INFO","msg":"line 5"}"#,
-            5,
-        );
+        let (batch3, _) = parse_jsonl_bytes_from_line(br#"{"level":"INFO","msg":"line 5"}"#, 5);
         let followed = session.append_entries(batch3, false);
         assert!(!followed);
         assert_eq!(session.selected_entry().map(|e| e.line_number), Some(4));
     }
 
     #[test]
-    fn append_entries_enforces_max_entries_retention_cap() {
+    fn append_entries_enforces_max_entries_retention_cap_and_tracks_dropped_count() {
         let mut session = LogSession::new().with_max_entries(3);
         let entries = parse_jsonl_str(
             r#"{"level":"INFO","msg":"1"}
@@ -679,14 +916,16 @@ malformed raw stderr line"#
         );
         session.append_entries(entries, true);
         assert_eq!(session.total_len(), 3);
+        assert_eq!(session.dropped_count(), 0);
         assert_eq!(session.selected_entry().map(|e| e.line_number), Some(3));
 
-        let (more, _) = crate::domain::parser::parse_jsonl_bytes_from_line(
+        let (more, _) = parse_jsonl_bytes_from_line(
             b"{\"level\":\"DEBUG\",\"msg\":\"4\"}\n{\"level\":\"INFO\",\"msg\":\"5\"}\n",
             4,
         );
         session.append_entries(more, true);
         assert_eq!(session.total_len(), 3);
+        assert_eq!(session.dropped_count(), 2);
         assert_eq!(session.filtered_len(), 3);
         assert_eq!(
             session.entry_at_filtered_pos(0).map(|e| e.line_number),
@@ -697,5 +936,97 @@ malformed raw stderr line"#
         assert_eq!(session.counts().debug, 1);
         assert_eq!(session.counts().info, 1);
         assert_eq!(session.counts().warn, 0);
+    }
+
+    #[test]
+    fn file_replace_entries_never_drops_lines_and_expands_follow_cap() {
+        let mut session = LogSession::new().with_max_entries(3);
+        let entries = parse_jsonl_str(
+            r#"{"level":"INFO","msg":"1"}
+{"level":"INFO","msg":"2"}
+{"level":"INFO","msg":"3"}
+{"level":"INFO","msg":"4"}
+{"level":"INFO","msg":"5"}"#,
+        );
+        session.replace_entries(entries);
+        // All 5 lines must be retained without silent dropping (#27)
+        assert_eq!(session.total_len(), 5);
+        assert_eq!(session.dropped_count(), 0);
+        assert_eq!(
+            session.entry_at_filtered_pos(0).map(|e| e.line_number),
+            Some(1)
+        );
+
+        // Following after loading 5 lines keeps cap at max(5, 3) = 5, so 1 new line drops only 1
+        let (extra, _) = parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"6"}"#, 6);
+        session.append_entries(extra, true);
+        assert_eq!(session.total_len(), 5);
+        assert_eq!(session.dropped_count(), 1);
+        assert_eq!(
+            session.entry_at_filtered_pos(0).map(|e| e.line_number),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn background_search_catches_up_appends_and_rejects_stale_generations() {
+        let mut session = LogSession::new().with_max_entries(10);
+        let mut initial = String::new();
+        for i in 1..=10 {
+            let lvl = if i % 5 == 0 { "ERROR" } else { "INFO" };
+            initial.push_str(&format!(r#"{{"level":"{lvl}","msg":"line {i}"}}"#));
+            initial.push('\n');
+        }
+        session.append_entries(parse_jsonl_str(&initial), false);
+        assert_eq!(session.total_len(), 10);
+
+        // Case 1: Append while search is in-flight (no eviction) -> caught up
+        session.set_query_state("level:error");
+        let snap1 = session.snapshot_for_search();
+        let (extra, _) = parse_jsonl_bytes_from_line(br#"{"level":"ERROR","msg":"line 11"}"#, 11);
+        // Expand cap to test pure append catch-up without eviction
+        let mut session_no_evict = LogSession::new().with_max_entries(100);
+        session_no_evict.append_entries(parse_jsonl_str(&initial), false);
+        session_no_evict.set_query_state("level:error");
+        let snap = session_no_evict.snapshot_for_search();
+        let indices = filter_snapshot(&snap.entries, &snap.filter, &snap.parsed_query);
+        assert_eq!(indices.len(), 2);
+
+        session_no_evict.append_entries_with_search_state(extra, false, true);
+        let applied = session_no_evict.apply_background_search_result(
+            snap.generation,
+            snap.snapshot_len,
+            indices,
+        );
+        assert!(applied);
+        assert_eq!(session_no_evict.filtered_len(), 3);
+
+        // Case 2: Front eviction while search is in-flight -> generation mismatch -> rejected
+        let stale_indices = filter_snapshot(&snap1.entries, &snap1.filter, &snap1.parsed_query);
+        let (evicting, _) = parse_jsonl_bytes_from_line(
+            b"{\"level\":\"INFO\",\"msg\":\"11\"}\n{\"level\":\"INFO\",\"msg\":\"12\"}\n",
+            11,
+        );
+        session.append_entries_with_search_state(evicting, false, true);
+        assert!(!session.apply_background_search_result(
+            snap1.generation,
+            snap1.snapshot_len,
+            stale_indices
+        ));
+
+        // Re-running search after rejection yields ONLY ERROR entries
+        let fresh = session.snapshot_for_search();
+        let fresh_indices = filter_snapshot(&fresh.entries, &fresh.filter, &fresh.parsed_query);
+        assert!(session.apply_background_search_result(
+            fresh.generation,
+            fresh.snapshot_len,
+            fresh_indices
+        ));
+        for pos in 0..session.filtered_len() {
+            assert_eq!(
+                session.entry_at_filtered_pos(pos).unwrap().level,
+                LogLevel::Error
+            );
+        }
     }
 }

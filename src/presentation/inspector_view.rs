@@ -15,7 +15,7 @@ use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::{KeyHint, LevelBadge, theme};
 use crate::presentation::search_input::SearchInputBuffer;
 use crate::usecase::port::{LogExporter, LogSource, LogUpdate};
-use crate::usecase::session::{LogSession, filter_entries};
+use crate::usecase::session::{LogSession, filter_snapshot};
 
 const ASYNC_FILTER_THRESHOLD: usize = 2_000;
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -222,9 +222,12 @@ impl LogInspectorView {
         let label = self.source.label();
         match update {
             LogUpdate::Replace(entries) => {
-                let total = entries.len();
+                // Cancel any in-flight search against the previous dataset.
+                self._search_task = None;
+                self.searching = false;
                 self.load_error = None;
                 self.session.replace_entries(entries);
+                let total = self.session.total_len();
                 if self.follow_mode {
                     self.session.select_last();
                 }
@@ -233,7 +236,11 @@ impl LogInspectorView {
             }
             LogUpdate::Append(entries) => {
                 self.load_error = None;
-                let auto_followed = self.session.append_entries(entries, self.follow_mode);
+                let auto_followed = self.session.append_entries_with_search_state(
+                    entries,
+                    self.follow_mode,
+                    self.searching,
+                );
                 if auto_followed {
                     self.sync_scroll();
                 }
@@ -274,9 +281,11 @@ impl LogInspectorView {
                 view.loading = false;
                 match result {
                     Ok(entries) => {
-                        let total = entries.len();
+                        view._search_task = None;
+                        view.searching = false;
                         view.load_error = None;
                         view.session.replace_entries(entries);
+                        let total = view.session.total_len();
                         if view.follow_mode {
                             view.session.select_last();
                         }
@@ -294,8 +303,17 @@ impl LogInspectorView {
         }));
     }
 
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.session = self.session.with_max_entries(max_entries);
+        self
+    }
+
     pub fn is_following(&self) -> bool {
         self.follow_mode
+    }
+
+    pub fn dropped_count(&self) -> usize {
+        self.session.dropped_count()
     }
 
     pub fn selected_entry(&self) -> Option<&LogEntry> {
@@ -343,19 +361,30 @@ impl LogInspectorView {
             return;
         }
 
-        let (entries, filter, parsed_query) = self.session.snapshot_for_search();
+        let snapshot = self.session.snapshot_for_search();
+        let generation = snapshot.generation;
+        let snapshot_len = snapshot.snapshot_len;
         self.searching = true;
         cx.notify();
 
         // Overwriting `_search_task` cancels any previous in-flight search immediately.
         self._search_task = Some(cx.spawn(async move |this, cx| {
             let indices = cx
-                .background_spawn(async move { filter_entries(&entries, &filter, &parsed_query) })
+                .background_spawn(async move {
+                    filter_snapshot(&snapshot.entries, &snapshot.filter, &snapshot.parsed_query)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if !view
+                    .session
+                    .apply_background_search_result(generation, snapshot_len, indices)
+                {
+                    // Dataset was replaced or front-evicted while searching; re-run against fresh state.
+                    view.schedule_filter_refresh(cx);
+                    return;
+                }
                 view.searching = false;
-                view.session.apply_filtered_indices(indices);
                 view.sync_scroll();
                 cx.notify();
             });
@@ -706,6 +735,21 @@ impl LogInspectorView {
                                 self.session.total_len()
                             )),
                     )
+                    .when(self.session.dropped_count() > 0, |this| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(theme::YELLOW_BG))
+                                .text_xs()
+                                .text_color(rgb(theme::YELLOW))
+                                .child(format!(
+                                    "{} older lines dropped",
+                                    self.session.dropped_count()
+                                )),
+                        )
+                    })
                     .when(can_follow, |this| {
                         this.child(
                             div()
@@ -2119,5 +2163,88 @@ mod tests {
             view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
             Some(4)
         );
+    }
+
+    #[gpui::test]
+    async fn background_search_handles_concurrent_append_replace_and_eviction(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::domain::parser::parse_jsonl_bytes_from_line;
+        use crate::usecase::port::LogUpdate;
+
+        fn make_lines(start: usize, count: usize) -> String {
+            let mut out = String::new();
+            for i in start..(start + count) {
+                let lvl = if i % 100 == 0 { "ERROR" } else { "INFO" };
+                out.push_str(&format!(
+                    r#"{{"level":"{lvl}","service":"api","msg":"line {i}"}}"#
+                ));
+                out.push('\n');
+            }
+            out
+        }
+
+        // Scenario 1: 5,000 lines (50 ERROR), start `level:error` search, append 300 lines (3 ERROR) -> expect 53
+        let source1: Arc<dyn LogSource> =
+            Arc::new(StdinLogSource::from_string(make_lines(1, 5_000)));
+        let view1 = cx.new(|cx| LogInspectorView::new(source1, cx));
+        cx.run_until_parked();
+        assert_eq!(view1.read_with(cx, |v, _| v.filtered_len()), 5_000);
+
+        view1.update(cx, |v, cx| v.set_query("level:error", cx));
+        assert!(view1.read_with(cx, |v, _| v.searching));
+        let (appended, _) = parse_jsonl_bytes_from_line(make_lines(5_001, 300).as_bytes(), 5_001);
+        view1.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Append(appended), cx)
+        });
+        cx.run_until_parked();
+        assert!(!view1.read_with(cx, |v, _| v.searching));
+        assert_eq!(view1.read_with(cx, |v, _| v.filtered_len()), 53);
+
+        // Scenario 2: While `level:error` is searching, replace with 10 INFO-only lines -> expect 0
+        view1.update(cx, |v, cx| v.set_query("level:error", cx));
+        assert!(view1.read_with(cx, |v, _| v.searching));
+        let mut info_only = String::new();
+        for i in 1..=10 {
+            info_only.push_str(&format!(r#"{{"level":"INFO","msg":"info {i}"}}"#));
+            info_only.push('\n');
+        }
+        let (replacement, _) = parse_jsonl_bytes_from_line(info_only.as_bytes(), 1);
+        view1.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Replace(replacement), cx)
+        });
+        cx.run_until_parked();
+        assert!(!view1.read_with(cx, |v, _| v.searching));
+        assert_eq!(view1.read_with(cx, |v, _| v.filtered_len()), 0);
+        assert!(view1.read_with(cx, |v, _| v.selected_entry().is_none()));
+
+        // Scenario 3: At retention cap, start `level:error` search, append enough lines to evict front -> ONLY ERROR entries appear
+        let source3: Arc<dyn LogSource> =
+            Arc::new(StdinLogSource::from_string(make_lines(1, 3_000)));
+        let view3 = cx.new(|cx| LogInspectorView::new(source3, cx).with_max_entries(3_000));
+        cx.run_until_parked();
+        assert_eq!(view3.read_with(cx, |v, _| v.filtered_len()), 3_000);
+
+        view3.update(cx, |v, cx| v.set_query("level:error", cx));
+        assert!(view3.read_with(cx, |v, _| v.searching));
+        // Append 250 lines (> 5% slack of 150) to trigger front eviction during background search
+        let (evict_batch, _) =
+            parse_jsonl_bytes_from_line(make_lines(3_001, 250).as_bytes(), 3_001);
+        view3.update(cx, |v, cx| {
+            v.apply_log_update(LogUpdate::Append(evict_batch), cx)
+        });
+        cx.run_until_parked();
+        assert!(!view3.read_with(cx, |v, _| v.searching));
+        assert!(view3.read_with(cx, |v, _| v.dropped_count() > 0));
+        view3.read_with(cx, |v, _| {
+            assert!(v.filtered_len() > 0);
+            for pos in 0..v.filtered_len() {
+                assert_eq!(
+                    v.session.entry_at_filtered_pos(pos).unwrap().level,
+                    LogLevel::Error,
+                    "non-ERROR entry leaked into filtered results at pos {pos}"
+                );
+            }
+        });
     }
 }

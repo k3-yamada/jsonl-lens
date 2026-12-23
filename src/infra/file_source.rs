@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::domain::LogEntry;
-use crate::domain::parser::{parse_jsonl_bytes, parse_jsonl_bytes_from_line};
+use crate::domain::parser::parse_jsonl_bytes_from_line;
 use crate::usecase::port::{LogSource, LogUpdate};
 
 #[derive(Debug, Default)]
@@ -113,8 +113,6 @@ impl LogSource for FileLogSource {
         }
 
         if entries.is_empty() {
-            // Keep `parse_jsonl_bytes` referenced for consistency if needed.
-            let _ = parse_jsonl_bytes(&[]);
             Ok(None)
         } else {
             Ok(Some(LogUpdate::Append(entries)))
