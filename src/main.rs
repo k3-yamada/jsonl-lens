@@ -14,22 +14,17 @@ use jsonl_lens::usecase::port::LogSource;
 
 fn resolve_log_source() -> Arc<dyn LogSource> {
     if let Some(arg) = std::env::args_os().nth(1) {
+        if arg == "--sample" {
+            return Arc::new(SampleLogSource);
+        }
         if arg == "-" {
-            match StdinLogSource::read_from_stdin() {
-                Ok(src) => return Arc::new(src),
-                Err(err) => {
-                    eprintln!("{err}");
-                    return Arc::new(SampleLogSource);
-                }
-            }
+            return Arc::new(StdinLogSource::read_from_stdin());
         }
         return Arc::new(FileLogSource::new(PathBuf::from(arg)));
     }
 
-    if !std::io::stdin().is_terminal()
-        && let Ok(src) = StdinLogSource::read_from_stdin()
-    {
-        return Arc::new(src);
+    if !std::io::stdin().is_terminal() {
+        return Arc::new(StdinLogSource::read_from_stdin());
     }
 
     Arc::new(SampleLogSource)
