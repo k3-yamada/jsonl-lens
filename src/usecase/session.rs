@@ -166,6 +166,18 @@ impl LogSession {
         self.filter.show_debug = !self.filter.show_debug;
     }
 
+    pub fn toggle_trace_state(&mut self) {
+        self.filter.show_trace = !self.filter.show_trace;
+    }
+
+    pub fn toggle_other_state(&mut self) {
+        self.filter.show_other = !self.filter.show_other;
+    }
+
+    pub fn solo_level_state(&mut self, level: crate::domain::LogLevel) {
+        self.filter.solo_level(level);
+    }
+
     pub fn toggle_invalid_only_state(&mut self) {
         self.filter.only_invalid_json = !self.filter.only_invalid_json;
     }
@@ -222,6 +234,21 @@ impl LogSession {
 
     pub fn toggle_debug(&mut self) {
         self.toggle_debug_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_trace(&mut self) {
+        self.toggle_trace_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_other(&mut self) {
+        self.toggle_other_state();
+        self.rebuild_filtered();
+    }
+
+    pub fn solo_level(&mut self, level: crate::domain::LogLevel) {
+        self.solo_level_state(level);
         self.rebuild_filtered();
     }
 

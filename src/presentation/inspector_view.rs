@@ -25,6 +25,8 @@ actions!(
         ToggleWarn,
         ToggleInfo,
         ToggleDebug,
+        ToggleTrace,
+        ToggleOther,
         ToggleInvalidOnly,
         ResetFilters,
         ToggleSearch,
@@ -45,7 +47,9 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("2", ToggleWarn, Some("LogInspector")),
         KeyBinding::new("3", ToggleInfo, Some("LogInspector")),
         KeyBinding::new("4", ToggleDebug, Some("LogInspector")),
-        KeyBinding::new("5", ToggleInvalidOnly, Some("LogInspector")),
+        KeyBinding::new("5", ToggleTrace, Some("LogInspector")),
+        KeyBinding::new("6", ToggleOther, Some("LogInspector")),
+        KeyBinding::new("7", ToggleInvalidOnly, Some("LogInspector")),
         KeyBinding::new("0", ResetFilters, Some("LogInspector")),
         KeyBinding::new("/", ToggleSearch, Some("LogInspector")),
         KeyBinding::new("c", CopySelectedJson, Some("LogInspector")),
@@ -241,6 +245,21 @@ impl LogInspectorView {
 
     fn on_toggle_debug(&mut self, _: &ToggleDebug, _window: &mut Window, cx: &mut Context<Self>) {
         self.session.toggle_debug_state();
+        self.schedule_filter_refresh(cx);
+    }
+
+    fn on_toggle_trace(&mut self, _: &ToggleTrace, _window: &mut Window, cx: &mut Context<Self>) {
+        self.session.toggle_trace_state();
+        self.schedule_filter_refresh(cx);
+    }
+
+    fn on_toggle_other(&mut self, _: &ToggleOther, _window: &mut Window, cx: &mut Context<Self>) {
+        self.session.toggle_other_state();
+        self.schedule_filter_refresh(cx);
+    }
+
+    fn solo_level(&mut self, level: LogLevel, cx: &mut Context<Self>) {
+        self.session.solo_level_state(level);
         self.schedule_filter_refresh(cx);
     }
 
@@ -451,9 +470,13 @@ impl LogInspectorView {
                         filter.show_error,
                         theme::RED,
                         theme::RED_BG,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                             this.search_focused = false;
-                            this.on_toggle_error(&ToggleError, window, cx);
+                            if event.modifiers().alt {
+                                this.solo_level(LogLevel::Error, cx);
+                            } else {
+                                this.on_toggle_error(&ToggleError, window, cx);
+                            }
                         }),
                     ))
                     .child(self.render_level_pill(
@@ -463,9 +486,13 @@ impl LogInspectorView {
                         filter.show_warn,
                         theme::YELLOW,
                         theme::YELLOW_BG,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                             this.search_focused = false;
-                            this.on_toggle_warn(&ToggleWarn, window, cx);
+                            if event.modifiers().alt {
+                                this.solo_level(LogLevel::Warn, cx);
+                            } else {
+                                this.on_toggle_warn(&ToggleWarn, window, cx);
+                            }
                         }),
                     ))
                     .child(self.render_level_pill(
@@ -475,9 +502,13 @@ impl LogInspectorView {
                         filter.show_info,
                         theme::BLUE,
                         theme::BLUE_BG,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                             this.search_focused = false;
-                            this.on_toggle_info(&ToggleInfo, window, cx);
+                            if event.modifiers().alt {
+                                this.solo_level(LogLevel::Info, cx);
+                            } else {
+                                this.on_toggle_info(&ToggleInfo, window, cx);
+                            }
                         }),
                     ))
                     .child(self.render_level_pill(
@@ -487,11 +518,49 @@ impl LogInspectorView {
                         filter.show_debug,
                         theme::TEAL,
                         theme::TEAL_BG,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                             this.search_focused = false;
-                            this.on_toggle_debug(&ToggleDebug, window, cx);
+                            if event.modifiers().alt {
+                                this.solo_level(LogLevel::Debug, cx);
+                            } else {
+                                this.on_toggle_debug(&ToggleDebug, window, cx);
+                            }
                         }),
                     ))
+                    .child(self.render_level_pill(
+                        "pill-trace",
+                        "TRACE",
+                        counts.trace,
+                        filter.show_trace,
+                        theme::TEXT_SUBTEXT,
+                        theme::BG_SURFACE0,
+                        cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                            this.search_focused = false;
+                            if event.modifiers().alt {
+                                this.solo_level(LogLevel::Trace, cx);
+                            } else {
+                                this.on_toggle_trace(&ToggleTrace, window, cx);
+                            }
+                        }),
+                    ))
+                    .when(counts.other > 0, |this| {
+                        this.child(self.render_level_pill(
+                            "pill-other",
+                            "OTHER",
+                            counts.other,
+                            filter.show_other,
+                            theme::MAUVE,
+                            theme::MAUVE_BG,
+                            cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                                this.search_focused = false;
+                                if event.modifiers().alt {
+                                    this.solo_level(LogLevel::Unknown, cx);
+                                } else {
+                                    this.on_toggle_other(&ToggleOther, window, cx);
+                                }
+                            }),
+                        ))
+                    })
                     .when(counts.invalid_json > 0, |this| {
                         this.child(self.render_level_pill(
                             "pill-invalid",
@@ -943,7 +1012,8 @@ impl LogInspectorView {
                     .items_center()
                     .gap_3()
                     .child(KeyHint::new("j/k", "Move"))
-                    .child(KeyHint::new("1-5", "Levels"))
+                    .child(KeyHint::new("1-7", "Levels"))
+                    .child(KeyHint::new("Alt+Click", "Solo"))
                     .child(KeyHint::new("/", "Filter"))
                     .child(KeyHint::new("0", "Reset"))
                     .child(KeyHint::new("c", "Copy"))
@@ -984,6 +1054,8 @@ impl Render for LogInspectorView {
             .on_action(cx.listener(Self::on_toggle_warn))
             .on_action(cx.listener(Self::on_toggle_info))
             .on_action(cx.listener(Self::on_toggle_debug))
+            .on_action(cx.listener(Self::on_toggle_trace))
+            .on_action(cx.listener(Self::on_toggle_other))
             .on_action(cx.listener(Self::on_toggle_invalid_only))
             .on_action(cx.listener(Self::on_reset_filters))
             .on_action(cx.listener(Self::on_toggle_search))
@@ -1088,12 +1160,12 @@ mod tests {
         cx.simulate_keystrokes("/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
 
-        // Type ALL characters that overlap with shortcuts: c, g, G, j, k, r, 0-5, /
-        cx.simulate_input("cgGjkr012345/");
+        // Type ALL characters that overlap with shortcuts: c, g, G, j, k, r, 0-7, /
+        cx.simulate_input("cgGjkr01234567/");
         assert!(view.read_with(&cx, |v, _| v.search_focused));
         assert_eq!(
             view.read_with(&cx, |v, _| v.query().to_string()),
-            "cgGjkr012345/"
+            "cgGjkr01234567/"
         );
 
         // Exit search mode via Escape, then verify shortcuts work again (`0` resets filters, `j` moves down)
