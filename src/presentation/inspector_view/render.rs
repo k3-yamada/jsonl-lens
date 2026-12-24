@@ -8,6 +8,7 @@ use super::actions::{
     CopyRawLine, CopySelectedJson, ExportFiltered, ReloadFile, ResetFilters, ToggleFollow,
     ToggleInvalidOnly,
 };
+use super::row_text::{ROW_PREVIEW_MAX_CHARS, line_number_column_width, single_line_preview};
 use crate::domain::LogLevel;
 use crate::domain::timestamp::format_short_timestamp;
 use crate::presentation::components::{
@@ -382,6 +383,9 @@ impl LogInspectorView {
                 .into_any_element();
         }
 
+        let line_number_width =
+            line_number_column_width(self.session.last_line_number().unwrap_or(0));
+
         div()
             .flex_1()
             .min_w_0()
@@ -392,7 +396,7 @@ impl LogInspectorView {
                 uniform_list(
                     "log-rows",
                     item_count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         range
                             .filter_map(|pos| {
                                 let entry = this.session.entry_at_filtered_pos(pos)?;
@@ -402,7 +406,15 @@ impl LogInspectorView {
                                     .as_deref()
                                     .map(format_short_timestamp)
                                     .unwrap_or_else(|| "—".to_string());
-                                let target = entry.target.as_deref().unwrap_or("-");
+                                // Rows have a fixed height: every cell is a single clipped
+                                // line so long or multi-line values never spill into
+                                // neighbouring rows (#43).
+                                let target = single_line_preview(
+                                    entry.target.as_deref().unwrap_or("-"),
+                                    ROW_PREVIEW_MAX_CHARS,
+                                );
+                                let message =
+                                    single_line_preview(&entry.message, ROW_PREVIEW_MAX_CHARS);
 
                                 Some(
                                     div()
@@ -426,8 +438,9 @@ impl LogInspectorView {
                                         }))
                                         .child(
                                             div()
-                                                .w(px(38.))
+                                                .w(line_number_width)
                                                 .flex_shrink_0()
+                                                .whitespace_nowrap()
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_MUTED))
                                                 .child(format!("#{}", entry.line_number)),
@@ -436,6 +449,7 @@ impl LogInspectorView {
                                             div()
                                                 .w(px(96.))
                                                 .flex_shrink_0()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_SUBTEXT))
                                                 .child(ts),
@@ -445,16 +459,16 @@ impl LogInspectorView {
                                             div()
                                                 .w(px(110.))
                                                 .flex_shrink_0()
-                                                .overflow_hidden()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(rgb(theme::MAUVE))
-                                                .child(target.to_string()),
+                                                .child(target),
                                         )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .overflow_hidden()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(rgb(
                                                     if entry.level == LogLevel::Error {
@@ -463,7 +477,7 @@ impl LogInspectorView {
                                                         theme::TEXT_PRIMARY
                                                     },
                                                 ))
-                                                .child(entry.message.to_string()),
+                                                .child(message),
                                         ),
                                 )
                             })

@@ -293,6 +293,12 @@ impl LogSession {
         self.entries.len()
     }
 
+    /// Line number of the newest loaded entry (the largest one, as line numbers ascend).
+    pub fn last_line_number(&self) -> Option<usize> {
+        let last = self.entries.len().checked_sub(1)?;
+        self.entries.get(last).map(|e| e.line_number)
+    }
+
     pub fn dropped_count(&self) -> usize {
         self.dropped_count
     }

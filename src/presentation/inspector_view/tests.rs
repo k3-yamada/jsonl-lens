@@ -776,3 +776,87 @@ async fn enabling_follow_during_zero_matches_follows_incoming_lines(cx: &mut Tes
         );
     }
 }
+
+#[gpui::test]
+async fn follow_updates_racing_with_reload_are_neither_lost_nor_duplicated(
+    cx: &mut TestAppContext,
+) {
+    use super::PolledUpdate;
+
+    fn append_error_lines(path: &std::path::Path, start: usize, count: usize) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(make_error_lines(start, count).as_bytes())
+            .unwrap();
+    }
+
+    let guard = TempFileGuard::unique("jsonl_lens_view_reload_race_test");
+    std::fs::write(guard.path(), make_error_lines(1, 3_000)).unwrap();
+    let file_source = Arc::new(FileLogSource::new(guard.to_path_buf()));
+    let source: Arc<dyn LogSource> = file_source.clone();
+    let view = cx.new(|cx| LogInspectorView::new(source, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_000);
+    view.update(cx, |v, _| {
+        v.follow_mode = true;
+        v.session.select_last();
+    });
+
+    // Case 1: a follow read is in flight when the user reloads (#44).
+    append_error_lines(guard.path(), 3_001, 5);
+    let in_flight = file_source.poll_follow().unwrap().expect("5 new lines");
+    append_error_lines(guard.path(), 3_006, 1);
+    view.update(cx, |v, cx| v.reload_async(cx));
+    assert!(view.read_with(cx, |v, _| v.loading));
+
+    // Delivered while the reload is still running: dropped, not shown.
+    let applied = view.update(cx, |v, cx| {
+        v.apply_follow_update(PolledUpdate::Other(in_flight.update), in_flight.receipt, cx)
+    });
+    assert!(!applied);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.loading));
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_006);
+
+    // Case 2: a read taken before the reload is delivered after it: rejected as stale,
+    // because the reload already contains those lines.
+    append_error_lines(guard.path(), 3_007, 2);
+    let before_reload = file_source.poll_follow().unwrap().expect("2 new lines");
+    view.update(cx, |v, cx| v.reload_async(cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_008);
+    let applied = view.update(cx, |v, cx| {
+        v.apply_follow_update(
+            PolledUpdate::Other(before_reload.update),
+            before_reload.receipt,
+            cx,
+        )
+    });
+    assert!(!applied);
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_008);
+
+    // Case 3: a read that was dropped is returned again by the next poll, so the
+    // lines appended meanwhile still reach the list exactly once.
+    append_error_lines(guard.path(), 3_009, 3);
+    let dropped = file_source.poll_follow().unwrap().expect("3 new lines");
+    view.update(cx, |v, _| v.loading = true);
+    let applied = view.update(cx, |v, cx| {
+        v.apply_follow_update(PolledUpdate::Other(dropped.update), dropped.receipt, cx)
+    });
+    assert!(!applied);
+    view.update(cx, |v, _| v.loading = false);
+
+    let retried = file_source
+        .poll_follow()
+        .unwrap()
+        .expect("same 3 lines again");
+    let applied = view.update(cx, |v, cx| {
+        v.apply_follow_update(PolledUpdate::Other(retried.update), retried.receipt, cx)
+    });
+    assert!(applied);
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 3_011);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+        Some(3_011)
+    );
+    assert!(file_source.poll_follow().unwrap().is_none());
+}
