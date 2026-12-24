@@ -445,6 +445,148 @@ async fn streaming_stdin_and_follow_preserves_older_selection(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn scrolling_up_while_following_releases_the_tail_until_scrolled_back_to_the_end(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+    fn scroll_list(cx: &mut VisualTestContext, delta_y: f32) {
+        let position = point(px(200.), px(300.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    let source: Arc<dyn LogSource> =
+        Arc::new(StdinLogSource::from_string(make_error_lines(1, 500)));
+    let (mut cx, view) = open_inspector_window(source, None, cx).await;
+    view.update(&mut cx, |v, cx| {
+        v.follow_mode = true;
+        v.session.select_last();
+        v.sync_scroll();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+
+    // Wheel up: the tail is released, so new rows no longer move the selection
+    // (and therefore no longer scroll the list back to the end) (#45).
+    scroll_list(&mut cx, 120.);
+    assert!(!view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+    let (batch, _) = parse_jsonl_bytes_from_line(make_error_lines(501, 3).as_bytes(), 501);
+    view.update(&mut cx, |v, cx| {
+        v.apply_log_update(LogUpdate::Append(batch), cx)
+    });
+    assert_eq!(view.read_with(&cx, |v, _| v.filtered_len()), 503);
+    assert_eq!(
+        view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+        Some(500)
+    );
+
+    // Wheel down, but not to the end: still released.
+    cx.run_until_parked();
+    scroll_list(&mut cx, -30.);
+    assert!(!view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+
+    // Wheel down to the end: the tail is pinned again and following continues.
+    scroll_list(&mut cx, -1_000_000.);
+    assert!(view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+    let (batch, _) = parse_jsonl_bytes_from_line(make_error_lines(504, 2).as_bytes(), 504);
+    view.update(&mut cx, |v, cx| {
+        v.apply_log_update(LogUpdate::Append(batch), cx)
+    });
+    assert_eq!(
+        view.read_with(&cx, |v, _| v.selected_entry().map(|e| e.line_number)),
+        Some(505)
+    );
+
+    // Without follow mode, scrolling never changes the tail state.
+    view.update(&mut cx, |v, _| v.follow_mode = false);
+    scroll_list(&mut cx, 120.);
+    assert!(view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+}
+
+#[gpui::test]
+async fn retention_eviction_keeps_the_rows_on_screen_in_place(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+    let source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_string(String::new()));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), move |window, cx| {
+                let view = cx.new(|cx| LogInspectorView::new(source, cx).with_max_entries(1_000));
+                view.focus_handle(cx).focus(window, cx);
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    let (initial, _) = parse_jsonl_bytes_from_line(make_error_lines(1, 1_000).as_bytes(), 1);
+    view.update(&mut cx, |v, cx| {
+        v.follow_mode = true;
+        v.apply_log_update(LogUpdate::Append(initial), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Scroll to the middle of the list (row 400 at the top) and stop following.
+    let position = point(px(200.), px(300.));
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(1_000_000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let row_height = px(super::LIST_ROW_HEIGHT);
+    view.update(&mut cx, |v, cx| {
+        let state = v.scroll_handle.0.borrow();
+        state
+            .base_handle
+            .set_offset(point(px(0.), -(row_height * 400.)));
+        drop(state);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(&cx, |v, _| v.session.stick_to_tail()));
+    let top_line = |v: &LogInspectorView| {
+        let offset = v.scroll_handle.0.borrow().base_handle.offset();
+        let top_pos = (-offset.y / row_height).round() as usize;
+        v.session
+            .entry_at_filtered_pos(top_pos)
+            .map(|e| e.line_number)
+    };
+    assert_eq!(view.read_with(&cx, |v, _| top_line(v)), Some(401));
+
+    // 100 more rows evict the 100 oldest: the same row must stay at the top (#46).
+    let (more, _) = parse_jsonl_bytes_from_line(make_error_lines(1_001, 100).as_bytes(), 1_001);
+    view.update(&mut cx, |v, cx| {
+        v.apply_log_update(LogUpdate::Append(more), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |v, _| v.dropped_count()), 100);
+    assert_eq!(view.read_with(&cx, |v, _| top_line(v)), Some(401));
+
+    // When the rows on screen themselves are evicted, the list shows its first row.
+    let (flood, _) = parse_jsonl_bytes_from_line(make_error_lines(1_101, 900).as_bytes(), 1_101);
+    view.update(&mut cx, |v, cx| {
+        v.apply_log_update(LogUpdate::Append(flood), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |v, _| top_line(v)), Some(1_001));
+}
+
+#[gpui::test]
 async fn background_search_handles_concurrent_append_replace_and_eviction(cx: &mut TestAppContext) {
     let make_lines = |start: usize, count: usize| {
         make_jsonl_lines(start, count, |i| {

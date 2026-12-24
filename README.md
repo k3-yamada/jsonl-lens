@@ -71,6 +71,8 @@ If reading from `stdin` fails, the error is shown in the UI rather than falling 
 - **Local file loads** read **all lines** with no line cap so log investigations never silently miss older entries.
 - **Streaming `stdin` and live `Follow` mode** enforce a retention cap of **1,000,000 lines** (or `max(loaded_lines, 1,000,000)` when enabling `Follow` on a file that already exceeds 1,000,000 lines) to bound memory during long-running sessions. Whenever older lines are evicted, the header continuously displays `<N> older lines dropped`.
 - **Memory usage estimate**: 500,000 lines (~94 MB JSONL) use roughly **404 MB** of memory; scaling linearly, 3,000,000 lines are estimated to use roughly **2.4 GB**.
+- **Scrolling while following**: scrolling the list up pauses auto-scroll so incoming lines do not pull the view back to the end; scroll back to the end (or press `Shift+G`) to resume. When the retention cap evicts old lines, the rows on screen stay in place.
+- **Large values**: the detail pane draws at most 20,000 characters of a message or formatted payload (2,000 per field value, 500 fields) and marks what was cut; `Copy Raw` / `Copy JSON` always copy the complete line. Formatted JSON keeps the original number spelling, key order, and duplicate keys.
 - **Log rotation (`Follow` mode)**: When file truncation or `rename`-based rotation (inode/device change on Unix) is detected, old lines are cleared and the new file is reloaded from line 1 (shown in the status bar). Note: in-place `copytruncate` rotation where the new file grows past the previous read offset within a single 250ms poll interval is not automatically detected; press `r` to reload manually.
 
 ## Keyboard Shortcuts
