@@ -30,6 +30,15 @@ pub fn truncation_note(shown_chars: usize, total_chars: usize) -> String {
     format!("\n\u{2026} (showing the first {shown_chars} of {total_chars} characters)")
 }
 
+/// Note appended to a formatted payload that was cut for display. Formatting
+/// adds line breaks and indentation, so the shown text is not a prefix of the
+/// raw line; the note therefore states the size of the raw line itself.
+pub fn payload_truncation_note(raw_line_chars: usize) -> String {
+    format!(
+        "\n\u{2026} (cut for display; the raw line has {raw_line_chars} characters)\nUse Copy Raw or Copy JSON for the complete line."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +61,8 @@ mod tests {
         assert!(shown.starts_with(&"\u{3042}".repeat(10)));
         assert!(shown.ends_with("(showing the first 10 of 30 characters)"));
         assert_eq!(shown.matches('\u{3042}').count(), 10);
+
+        assert!(payload_truncation_note(18_000).contains("the raw line has 18000 characters"));
 
         let ascii = truncate_for_display(&"x".repeat(25_000), DETAIL_TEXT_MAX_CHARS);
         assert!(ascii.ends_with("(showing the first 20000 of 25000 characters)"));

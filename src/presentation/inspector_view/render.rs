@@ -15,8 +15,8 @@ use crate::presentation::components::{
     KeyHint, LevelBadge, StatusTag, action_button, level_colors, theme,
 };
 use crate::presentation::display_text::{
-    DETAIL_FIELDS_MAX, DETAIL_TEXT_MAX_CHARS, FIELD_TEXT_MAX_CHARS, truncate_for_display,
-    truncation_note,
+    DETAIL_FIELDS_MAX, DETAIL_TEXT_MAX_CHARS, FIELD_TEXT_MAX_CHARS, payload_truncation_note,
+    truncate_for_display,
 };
 
 const LEVEL_PILLS: [(&str, LogLevel, bool); 6] = [
@@ -33,6 +33,13 @@ impl LogInspectorView {
         let source_label = self.source.label();
         let can_follow = self.source.supports_follow() || self.source.is_streaming();
         let following = self.follow_mode;
+        let follow_label = if self.follow_paused() {
+            "Follow: PAUSED"
+        } else if following {
+            "Follow: ON"
+        } else {
+            "Follow"
+        };
 
         div()
             .h(px(46.))
@@ -130,7 +137,7 @@ impl LogInspectorView {
                                     this.search_focused = false;
                                     this.on_toggle_follow(&ToggleFollow, window, cx);
                                 }))
-                                .child(if following { "Follow: ON" } else { "Follow" }),
+                                .child(follow_label),
                         )
                     })
                     .child(action_button(
@@ -499,8 +506,14 @@ impl LogInspectorView {
 
         let line_number = entry.line_number;
         let level = entry.level;
-        let timestamp = entry.timestamp.as_deref().unwrap_or("N/A").to_string();
-        let target = entry.target.as_deref().unwrap_or("N/A").to_string();
+        let timestamp = truncate_for_display(
+            entry.timestamp.as_deref().unwrap_or("N/A"),
+            FIELD_TEXT_MAX_CHARS,
+        );
+        let target = truncate_for_display(
+            entry.target.as_deref().unwrap_or("N/A"),
+            FIELD_TEXT_MAX_CHARS,
+        );
         // Everything drawn here is length-limited so one huge value cannot make
         // every frame slow (#47). Copy actions still use the complete text.
         let message = truncate_for_display(&entry.message, DETAIL_TEXT_MAX_CHARS);
@@ -520,9 +533,7 @@ impl LogInspectorView {
         let (mut pretty_json, payload_truncated) =
             entry.format_pretty_json_capped(Some(DETAIL_TEXT_MAX_CHARS));
         if payload_truncated {
-            let total_chars = entry.raw_json.chars().count();
-            pretty_json.push_str(&truncation_note(DETAIL_TEXT_MAX_CHARS, total_chars));
-            pretty_json.push_str("\nUse Copy Raw or Copy JSON for the complete line.");
+            pretty_json.push_str(&payload_truncation_note(entry.raw_json.chars().count()));
         }
         let is_valid_json = entry.is_valid_json;
         let has_invalid_utf8 = entry.has_invalid_utf8;

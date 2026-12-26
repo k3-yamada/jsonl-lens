@@ -504,6 +504,19 @@ async fn scrolling_up_while_following_releases_the_tail_until_scrolled_back_to_t
         Some(505)
     );
 
+    // Paused, then a filter shortens the list so it no longer scrolls: there is
+    // no "end" left to reach, so scrolling down resumes following.
+    scroll_list(&mut cx, 120.);
+    assert!(view.read_with(&cx, |v, _| v.follow_paused()));
+    view.update(&mut cx, |v, cx| v.set_query("\"err 50\"", cx));
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |v, _| v.filtered_len()) < 15);
+    assert!(view.read_with(&cx, |v, _| v.follow_paused()));
+    scroll_list(&mut cx, -30.);
+    assert!(!view.read_with(&cx, |v, _| v.follow_paused()));
+    view.update(&mut cx, |v, cx| v.set_query("", cx));
+    cx.run_until_parked();
+
     // Without follow mode, scrolling never changes the tail state.
     view.update(&mut cx, |v, _| v.follow_mode = false);
     scroll_list(&mut cx, 120.);

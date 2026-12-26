@@ -111,7 +111,13 @@ fn parse_object_entry(
     // Numbers outside `u64`/`i64` or with more digits than `f64` holds would be
     // shown in a different spelling. Only lines with a long digit run can contain
     // one, so the exact spellings are collected just for those lines (#48).
-    let exact_numbers = contains_long_digit_run(trimmed).then(|| {
+    // Only numbers that `serde_json` had to store as `f64` can differ from the
+    // raw text, so lines without one (string IDs, `u64` timestamps) skip the
+    // extra pass even when they contain long digit runs.
+    let has_f64_number = flattened
+        .iter()
+        .any(|(_, value)| matches!(value, Value::Number(number) if number.is_f64()));
+    let exact_numbers = (has_f64_number && contains_long_digit_run(trimmed)).then(|| {
         let mut exact = HashMap::new();
         collect_exact_number_texts(trimmed, "", 0, &mut exact);
         exact
@@ -481,6 +487,28 @@ mod tests {
                 ("count", "1766376070102"),
                 ("order", "1234567890123456789012"),
                 ("ratio", "0.5")
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_number_pass_runs_only_for_lines_with_an_f64_number() {
+        use super::contains_long_digit_run;
+        // Long digit runs in strings or in `u64` values need no second pass, and
+        // their values are shown exactly as before.
+        let ids = r#"{"trace":"12345678901234567890","snowflake":1234567890123456789,"msg":"x"}"#;
+        assert!(contains_long_digit_run(ids));
+        let entry = parse_line(1, ids);
+        let fields: Vec<(&str, &str)> = entry
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("snowflake", "1234567890123456789"),
+                ("trace", "12345678901234567890")
             ]
         );
     }

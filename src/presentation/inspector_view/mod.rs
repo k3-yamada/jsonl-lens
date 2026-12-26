@@ -463,7 +463,10 @@ impl LogInspectorView {
         let delta_y = event.delta.pixel_delta(px(LIST_ROW_HEIGHT)).y;
         if delta_y > px(0.) {
             self.release_tail_by_scroll(cx);
-        } else if delta_y < px(0.) && self.scroll_handle.is_scrolled_to_end() == Some(true) {
+        } else if delta_y < px(0.) && self.scroll_handle.is_scrolled_to_end() != Some(false) {
+            // Also covers a list that no longer scrolls (e.g. a filter shortened it
+            // while paused): there is no further "end" to reach, so scrolling down
+            // resumes following.
             self.pin_tail_by_scroll(cx);
         }
     }
@@ -475,6 +478,12 @@ impl LogInspectorView {
                 "Follow paused (scroll to the end or press Shift+G to resume)".into();
             cx.notify();
         }
+    }
+
+    /// Follow mode is on but the list is not tracking the newest rows, because
+    /// the user scrolled up or selected an older row.
+    pub(super) fn follow_paused(&self) -> bool {
+        self.follow_mode && !self.session.stick_to_tail()
     }
 
     fn pin_tail_by_scroll(&mut self, cx: &mut Context<Self>) {

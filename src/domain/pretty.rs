@@ -16,7 +16,10 @@ const INDENT: &str = "  ";
 /// output was cut short. `raw` must be valid JSON.
 pub fn pretty_print_raw_json(raw: &str, max_chars: Option<usize>) -> (String, bool) {
     let limit = max_chars.unwrap_or(usize::MAX);
-    let mut out = String::with_capacity(raw.len().min(limit).saturating_add(raw.len() / 4));
+    // Sized from what will actually be produced: a capped view of a huge line
+    // must not reserve memory proportional to the whole line on every frame.
+    let expected = raw.len().min(limit);
+    let mut out = String::with_capacity(expected.saturating_add(expected / 4));
     let mut emitted = 0usize;
     let mut depth = 0usize;
     let mut in_string = false;
