@@ -43,6 +43,9 @@ pub struct LogSession {
     /// Monotonically increasing generation bumped on `replace_entries` or
     /// `replace_last_and_append` so stale background search indices are rejected.
     generation: u64,
+    /// Rows removed from the front of the visible list by retention-cap eviction
+    /// since the last `take_evicted_visible_rows` call.
+    evicted_visible_rows: usize,
 }
 
 impl Default for LogSession {
@@ -61,6 +64,7 @@ impl Default for LogSession {
             effective_max_entries: DEFAULT_MAX_ENTRIES,
             dropped_count: 0,
             generation: 0,
+            evicted_visible_rows: 0,
         }
     }
 }
@@ -84,6 +88,20 @@ impl LogSession {
 
     pub fn stick_to_tail(&self) -> bool {
         self.stick_to_tail
+    }
+
+    /// Record the user's intent expressed by scrolling: scrolling away from the
+    /// newest rows releases the tail, scrolling back to the end pins it again.
+    /// The selection itself is left unchanged.
+    pub fn set_stick_to_tail(&mut self, stick_to_tail: bool) {
+        self.stick_to_tail = stick_to_tail;
+    }
+
+    /// Number of rows that retention-cap eviction removed from the front of the
+    /// visible list since the last call. The view uses it to keep the rows the
+    /// user is looking at in place (#46).
+    pub fn take_evicted_visible_rows(&mut self) -> usize {
+        std::mem::take(&mut self.evicted_visible_rows)
     }
 
     pub fn from_entries(entries: Vec<LogEntry>) -> Self {
@@ -114,6 +132,7 @@ impl LogSession {
         self.generation = self.generation.wrapping_add(1);
         self.filtered_indices.clear();
         self.selected_pos = None;
+        self.evicted_visible_rows = 0;
 
         self.selected_entry_id = prev_line_number.and_then(|line_no| {
             if self.entries.is_empty() {
@@ -261,6 +280,7 @@ impl LogSession {
                 self.filtered_indices.pop_front();
                 cut += 1;
             }
+            self.evicted_visible_rows += cut;
 
             if self.filtered_indices.is_empty() {
                 self.selected_pos = None;
@@ -591,6 +611,46 @@ mod tests {
 {"timestamp":"2026-12-22T00:00:03Z","level":"INFO","service":"api","message":"C"}
 {"timestamp":"2026-12-22T00:00:04Z","level":"INFO","service":"api","message":"D"}
 malformed raw stderr line"#
+    }
+
+    #[test]
+    fn eviction_reports_rows_removed_from_the_visible_list_and_scroll_intent_is_explicit() {
+        fn lines(start: usize, count: usize) -> Vec<crate::domain::LogEntry> {
+            let mut raw = String::new();
+            for i in start..start + count {
+                let level = if i % 2 == 0 { "ERROR" } else { "INFO" };
+                raw.push_str(&format!(r#"{{"level":"{level}","msg":"m{i}"}}"#));
+                raw.push('\n');
+            }
+            parse_jsonl_bytes_from_line(raw.as_bytes(), start).0
+        }
+
+        let mut session = LogSession::new().with_max_entries(10);
+        session.append_entries(lines(1, 10), true);
+        assert_eq!(session.take_evicted_visible_rows(), 0);
+
+        // 4 of 10 rows are evicted and all of them were visible.
+        session.append_entries(lines(11, 4), true);
+        assert_eq!(session.take_evicted_visible_rows(), 4);
+        assert_eq!(session.take_evicted_visible_rows(), 0);
+
+        // With a filter, only the evicted rows that were listed count (#46).
+        session.set_query("level:error");
+        assert_eq!(session.filtered_len(), 5);
+        session.append_entries(lines(15, 4), true);
+        assert_eq!(session.total_len(), 10);
+        assert_eq!(session.take_evicted_visible_rows(), 2);
+
+        // Scrolling releases and re-pins the tail without touching the selection (#45).
+        session.select_last();
+        let selected = session.selected_entry().map(|e| e.line_number);
+        session.set_stick_to_tail(false);
+        assert!(!session.stick_to_tail());
+        assert!(!session.append_entries(lines(19, 2), true));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), selected);
+        session.set_stick_to_tail(true);
+        assert!(session.append_entries(lines(21, 2), true));
+        assert_eq!(session.selected_entry().map(|e| e.line_number), Some(22));
     }
 
     #[test]

@@ -1,11 +1,15 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::domain::{LogEntry, LogLevel};
 
 const MAX_NEST_DEPTH: usize = 6;
 const UTF8_BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
+/// A number needs at least this many digits before `f64` can lose any of them.
+const LOSSY_NUMBER_MIN_DIGITS: usize = 16;
 
 /// Parse raw bytes as JSONL/NDJSON, stripping a leading UTF-8 BOM and converting
 /// invalid UTF-8 sequences line-by-line with lossy replacement instead of failing
@@ -103,6 +107,33 @@ fn parse_object_entry(
 ) -> LogEntry {
     let mut flattened: Vec<(Cow<'_, str>, &Value)> = Vec::with_capacity(map.len());
     flatten_object(map, "", 0, &mut flattened);
+
+    // Numbers outside `u64`/`i64` or with more digits than `f64` holds would be
+    // shown in a different spelling. Only lines with a long digit run can contain
+    // one, so the exact spellings are collected just for those lines (#48).
+    // Only numbers that `serde_json` had to store as `f64` can differ from the
+    // raw text, so lines without one (string IDs, `u64` timestamps) skip the
+    // extra pass even when they contain long digit runs.
+    let has_f64_number = flattened
+        .iter()
+        .any(|(_, value)| matches!(value, Value::Number(number) if number.is_f64()));
+    let exact_numbers = (has_f64_number && contains_long_digit_run(trimmed)).then(|| {
+        let mut exact = HashMap::new();
+        collect_exact_number_texts(trimmed, "", 0, &mut exact);
+        exact
+    });
+    let display_value = |key: &str, value: &Value| -> String {
+        if let (Value::Number(number), Some(exact)) = (value, exact_numbers.as_ref())
+            && let Some(raw_text) = exact.get(key)
+        {
+            let parsed_text = number.to_string();
+            if !decimal_text_eq(raw_text, &parsed_text) {
+                return (*raw_text).to_string();
+            }
+            return parsed_text;
+        }
+        format_compact_value(value)
+    };
 
     let mut consumed: [Option<usize>; 4] = [None; 4];
 
@@ -208,7 +239,7 @@ fn parse_object_entry(
         } else {
             k.as_ref().into()
         };
-        fields.push((display_key, format_compact_value(v).into_boxed_str()));
+        fields.push((display_key, display_value(k, v).into_boxed_str()));
     }
     fields.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -301,6 +332,96 @@ fn intern_meta_key(key: &str) -> Cow<'static, str> {
     }
 }
 
+/// Whether `line` contains a run of digits (optionally with `.`) long enough
+/// that a number in it could lose digits when stored as `f64`.
+fn contains_long_digit_run(line: &str) -> bool {
+    let mut digits = 0usize;
+    for &b in line.as_bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+            if digits >= LOSSY_NUMBER_MIN_DIGITS {
+                return true;
+            }
+        } else if b != b'.' {
+            digits = 0;
+        }
+    }
+    false
+}
+
+/// Collect the original spelling of every number in `raw` (a JSON object),
+/// keyed by the same flattened key that `flatten_object` produces.
+fn collect_exact_number_texts<'a>(
+    raw: &'a str,
+    prefix: &str,
+    depth: usize,
+    out: &mut HashMap<String, &'a str>,
+) {
+    let Ok(map) = serde_json::from_str::<HashMap<String, &'a RawValue>>(raw) else {
+        return;
+    };
+    for (key, raw_value) in map {
+        let text = raw_value.get();
+        let full_key = if prefix.is_empty() {
+            key
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match text.as_bytes().first() {
+            Some(b'{') if depth < MAX_NEST_DEPTH => {
+                collect_exact_number_texts(text, &full_key, depth + 1, out);
+            }
+            Some(b) if b.is_ascii_digit() || *b == b'-' => {
+                out.insert(full_key, text);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compare two JSON number spellings by decimal value (`1.10` == `1.1`,
+/// `1e2` == `100`), without going through `f64`.
+fn decimal_text_eq(a: &str, b: &str) -> bool {
+    match (normalize_decimal(a), normalize_decimal(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Normalize a JSON number into `(negative, significant digits, power of ten)`
+/// with no leading or trailing zeros, so equal values compare equal.
+fn normalize_decimal(text: &str) -> Option<(bool, String, i64)> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(pos) => (&unsigned[..pos], unsigned[pos + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = format!("{int_part}{frac_part}");
+    let mut power = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    let trailing_zeros = digits.len() - digits.trim_end_matches('0').len();
+    digits.truncate(digits.len() - trailing_zeros);
+    power = power.checked_add(i64::try_from(trailing_zeros).ok()?)?;
+    let digits = digits.trim_start_matches('0').to_string();
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    Some((negative, digits, power))
+}
+
 fn format_compact_value(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -317,6 +438,105 @@ fn format_compact_value(value: &Value) -> String {
 mod tests {
     use super::{parse_jsonl_bytes, parse_line};
     use crate::domain::LogLevel;
+
+    #[test]
+    fn numbers_that_f64_cannot_hold_keep_their_original_spelling() {
+        let entry = parse_line(
+            1,
+            r#"{"id":12345678901234567890123,"n":0.12345678901234567890,"a":1.10,"neg":-98765432109876543210,"ctx":{"trace":340282366920938463463374607431768211455},"small":42,"msg":"x"}"#,
+        );
+        let field = |key: &str| {
+            entry
+                .fields
+                .iter()
+                .find(|(k, _)| k.as_ref() == key)
+                .map(|(_, v)| v.to_string())
+        };
+        assert_eq!(field("id").as_deref(), Some("12345678901234567890123"));
+        assert_eq!(field("n").as_deref(), Some("0.12345678901234567890"));
+        assert_eq!(field("neg").as_deref(), Some("-98765432109876543210"));
+        assert_eq!(
+            field("ctx.trace").as_deref(),
+            Some("340282366920938463463374607431768211455")
+        );
+        // Values that `f64` holds exactly keep the usual normalized spelling.
+        assert_eq!(field("a").as_deref(), Some("1.1"));
+        assert_eq!(field("small").as_deref(), Some("42"));
+        assert!(entry.matches_query("id:12345678901234567890123"));
+
+        // The formatted payload is the raw line re-indented, digit for digit.
+        let pretty = entry.format_pretty_json();
+        assert!(pretty.contains("\"id\": 12345678901234567890123,"));
+        assert!(pretty.contains("\"a\": 1.10,"));
+    }
+
+    #[test]
+    fn long_digit_runs_inside_strings_do_not_change_field_values() {
+        let entry = parse_line(
+            1,
+            r#"{"order":"1234567890123456789012","count":1766376070102,"ratio":0.5,"msg":"x"}"#,
+        );
+        let fields: Vec<(&str, &str)> = entry
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("count", "1766376070102"),
+                ("order", "1234567890123456789012"),
+                ("ratio", "0.5")
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_number_pass_runs_only_for_lines_with_an_f64_number() {
+        use super::contains_long_digit_run;
+        // Long digit runs in strings or in `u64` values need no second pass, and
+        // their values are shown exactly as before.
+        let ids = r#"{"trace":"12345678901234567890","snowflake":1234567890123456789,"msg":"x"}"#;
+        assert!(contains_long_digit_run(ids));
+        let entry = parse_line(1, ids);
+        let fields: Vec<(&str, &str)> = entry
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("snowflake", "1234567890123456789"),
+                ("trace", "12345678901234567890")
+            ]
+        );
+    }
+
+    #[test]
+    fn decimal_spellings_compare_by_value() {
+        use super::{contains_long_digit_run, decimal_text_eq};
+        assert!(decimal_text_eq("1.10", "1.1"));
+        assert!(decimal_text_eq("1e2", "100"));
+        assert!(decimal_text_eq("1E+2", "100.0"));
+        assert!(decimal_text_eq("-0.0", "0"));
+        assert!(decimal_text_eq("12.5e-1", "1.25"));
+        assert!(!decimal_text_eq(
+            "12345678901234567890123",
+            "1.2345678901234568e22"
+        ));
+        assert!(!decimal_text_eq(
+            "0.12345678901234567890",
+            "0.12345678901234568"
+        ));
+        assert!(!decimal_text_eq("-1", "1"));
+
+        assert!(contains_long_digit_run(r#"{"id":1234567890123456}"#));
+        assert!(contains_long_digit_run(r#"{"n":0.123456789012345678}"#));
+        assert!(!contains_long_digit_run(
+            r#"{"ts":"2026-12-22T04:01:10.102Z","n":123456789012345}"#
+        ));
+    }
 
     #[test]
     fn parses_tracing_pino_zap_and_slog_default_outputs() {

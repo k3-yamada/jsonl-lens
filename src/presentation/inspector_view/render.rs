@@ -3,6 +3,7 @@ use gpui::{
     prelude::*, px, rgb, uniform_list,
 };
 
+use super::LIST_ROW_HEIGHT;
 use super::LogInspectorView;
 use super::actions::{
     CopyRawLine, CopySelectedJson, ExportFiltered, ReloadFile, ResetFilters, ToggleFollow,
@@ -13,6 +14,10 @@ use crate::domain::LogLevel;
 use crate::domain::timestamp::format_short_timestamp;
 use crate::presentation::components::{
     KeyHint, LevelBadge, StatusTag, action_button, level_colors, theme,
+};
+use crate::presentation::display_text::{
+    DETAIL_FIELDS_MAX, DETAIL_TEXT_MAX_CHARS, FIELD_TEXT_MAX_CHARS, payload_truncation_note,
+    truncate_for_display,
 };
 
 const LEVEL_PILLS: [(&str, LogLevel, bool); 6] = [
@@ -29,6 +34,13 @@ impl LogInspectorView {
         let source_label = self.source.label();
         let can_follow = self.source.supports_follow() || self.source.is_streaming();
         let following = self.follow_mode;
+        let follow_label = if self.follow_paused() {
+            "Follow: PAUSED"
+        } else if following {
+            "Follow: ON"
+        } else {
+            "Follow"
+        };
 
         div()
             .h(px(46.))
@@ -126,7 +138,7 @@ impl LogInspectorView {
                                     this.search_focused = false;
                                     this.on_toggle_follow(&ToggleFollow, window, cx);
                                 }))
-                                .child(if following { "Follow: ON" } else { "Follow" }),
+                                .child(follow_label),
                         )
                     })
                     .child(action_button(
@@ -424,7 +436,7 @@ impl LogInspectorView {
                                 Some(
                                     div()
                                         .id(("log-row", pos))
-                                        .h(px(30.))
+                                        .h(px(LIST_ROW_HEIGHT))
                                         .w_full()
                                         .px_3()
                                         .flex()
@@ -514,15 +526,35 @@ impl LogInspectorView {
 
         let line_number = entry.line_number;
         let level = entry.level;
-        let timestamp = entry.timestamp.as_deref().unwrap_or("N/A").to_string();
-        let target = entry.target.as_deref().unwrap_or("N/A").to_string();
-        let message = entry.message.to_string();
+        let timestamp = truncate_for_display(
+            entry.timestamp.as_deref().unwrap_or("N/A"),
+            FIELD_TEXT_MAX_CHARS,
+        );
+        let target = truncate_for_display(
+            entry.target.as_deref().unwrap_or("N/A"),
+            FIELD_TEXT_MAX_CHARS,
+        );
+        // Everything drawn here is length-limited so one huge value cannot make
+        // every frame slow (#47). Copy actions still use the complete text.
+        let message = truncate_for_display(&entry.message, DETAIL_TEXT_MAX_CHARS);
+        let total_fields = entry.fields.len();
         let fields: Vec<(String, String)> = entry
             .fields
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .take(DETAIL_FIELDS_MAX)
+            .map(|(k, v)| {
+                (
+                    truncate_for_display(k, FIELD_TEXT_MAX_CHARS),
+                    truncate_for_display(v, FIELD_TEXT_MAX_CHARS),
+                )
+            })
             .collect();
-        let pretty_json = entry.format_pretty_json();
+        let hidden_fields = total_fields - fields.len();
+        let (mut pretty_json, payload_truncated) =
+            entry.format_pretty_json_capped(Some(DETAIL_TEXT_MAX_CHARS));
+        if payload_truncated {
+            pretty_json.push_str(&payload_truncation_note(entry.raw_json.chars().count()));
+        }
         let is_valid_json = entry.is_valid_json;
         let has_invalid_utf8 = entry.has_invalid_utf8;
 
@@ -648,8 +680,6 @@ impl LogInspectorView {
                                 .flex()
                                 .flex_col()
                                 .children(fields.into_iter().enumerate().map(|(ix, (k, v))| {
-                                    let key_for_click = k.clone();
-                                    let val_for_click = v.clone();
                                     div()
                                         .id(("field-row", ix))
                                         .px_3()
@@ -665,18 +695,20 @@ impl LogInspectorView {
                                         .on_click(cx.listener(
                                             move |view, event: &ClickEvent, _, cx| {
                                                 view.search_focused = false;
+                                                // Look the full value up at click time: the
+                                                // drawn text may be a shortened copy.
+                                                let Some((key, value)) = view
+                                                    .session
+                                                    .selected_entry()
+                                                    .and_then(|entry| entry.fields.get(ix))
+                                                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                                                else {
+                                                    return;
+                                                };
                                                 if event.modifiers().alt {
-                                                    view.copy_field_value(
-                                                        &key_for_click,
-                                                        &val_for_click,
-                                                        cx,
-                                                    );
+                                                    view.copy_field_value(&key, &value, cx);
                                                 } else {
-                                                    view.append_field_filter(
-                                                        &key_for_click,
-                                                        &val_for_click,
-                                                        cx,
-                                                    );
+                                                    view.append_field_filter(&key, &value, cx);
                                                 }
                                             },
                                         ))
@@ -689,7 +721,19 @@ impl LogInspectorView {
                                         .child(
                                             div().text_color(rgb(theme::GREEN)).min_w_0().child(v),
                                         )
-                                })),
+                                }))
+                                .when(hidden_fields > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .px_3()
+                                            .py_1p5()
+                                            .text_xs()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!(
+                                                "\u{2026} {hidden_fields} more fields not shown"
+                                            )),
+                                    )
+                                }),
                         ),
                 )
             })

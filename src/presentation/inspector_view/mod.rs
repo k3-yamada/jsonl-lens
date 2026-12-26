@@ -10,8 +10,9 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Render, ScrollStrategy,
-    SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, rgb,
+    App, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Render, ScrollEvent,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, point, prelude::*,
+    px, rgb,
 };
 
 pub use actions::*;
@@ -28,6 +29,8 @@ enum PolledUpdate {
 }
 
 const ASYNC_FILTER_THRESHOLD: usize = 2_000;
+/// Fixed height of one row of the log list, in pixels.
+pub(super) const LIST_ROW_HEIGHT: f32 = 30.0;
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const FILE_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -291,9 +294,7 @@ impl LogInspectorView {
                     self.follow_mode,
                     self.searching,
                 );
-                if auto_followed {
-                    self.sync_scroll();
-                }
+                self.keep_scroll_position_after_append(auto_followed);
                 let total = self.session.total_len();
                 self.status_message = if self.source.is_streaming() {
                     format!("Streaming {total} lines from {label}").into()
@@ -308,9 +309,7 @@ impl LogInspectorView {
                     self.follow_mode,
                     self.searching,
                 );
-                if auto_followed {
-                    self.sync_scroll();
-                }
+                self.keep_scroll_position_after_append(auto_followed);
                 let total = self.session.total_len();
                 self.status_message = format!("Following {label} ({total} lines)").into();
             }
@@ -475,6 +474,73 @@ impl LogInspectorView {
         if let Some(pos) = self.session.selected_pos() {
             self.scroll_handle
                 .scroll_to_item(pos, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// After an append: follow the tail when it was auto-selected; otherwise keep
+    /// the rows on screen where they are. Retention-cap eviction removes rows from
+    /// the top of the list, which would shift everything below by that many rows
+    /// if the pixel offset stayed the same (#46).
+    fn keep_scroll_position_after_append(&mut self, auto_followed: bool) {
+        let evicted_rows = self.session.take_evicted_visible_rows();
+        if auto_followed {
+            self.sync_scroll();
+            return;
+        }
+        if evicted_rows == 0 {
+            return;
+        }
+        let state = self.scroll_handle.0.borrow();
+        let offset = state.base_handle.offset();
+        let shifted = offset.y + px(LIST_ROW_HEIGHT) * evicted_rows as f32;
+        state
+            .base_handle
+            .set_offset(point(offset.x, shifted.min(px(0.))));
+    }
+
+    /// Scrolling the list expresses whether the user wants to stay at the newest
+    /// rows: scrolling up releases the tail so incoming rows no longer pull the
+    /// list back down, and scrolling back to the end pins it again (#45).
+    fn on_list_scrolled(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.follow_mode {
+            return;
+        }
+        let delta_y = event.delta.pixel_delta(px(LIST_ROW_HEIGHT)).y;
+        if delta_y > px(0.) {
+            self.release_tail_by_scroll(cx);
+        } else if delta_y < px(0.) && self.scroll_handle.is_scrolled_to_end() != Some(false) {
+            // Also covers a list that no longer scrolls (e.g. a filter shortened it
+            // while paused): there is no further "end" to reach, so scrolling down
+            // resumes following.
+            self.pin_tail_by_scroll(cx);
+        }
+    }
+
+    fn release_tail_by_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.session.stick_to_tail() && self.scroll_handle.is_scrollable() {
+            self.session.set_stick_to_tail(false);
+            self.status_message =
+                "Follow paused (scroll to the end or press Shift+G to resume)".into();
+            cx.notify();
+        }
+    }
+
+    /// Follow mode is on but the list is not tracking the newest rows, because
+    /// the user scrolled up or selected an older row.
+    pub(super) fn follow_paused(&self) -> bool {
+        self.follow_mode && !self.session.stick_to_tail()
+    }
+
+    fn pin_tail_by_scroll(&mut self, cx: &mut Context<Self>) {
+        if !self.session.stick_to_tail() {
+            self.session.set_stick_to_tail(true);
+            self.status_message = "Follow resumed".into();
+            cx.notify();
         }
     }
 
@@ -795,7 +861,16 @@ impl Render for LogInspectorView {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .child(self.render_list_pane(cx))
+                    .child(
+                        div()
+                            .id("log-list-area")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .on_scroll(cx.listener(Self::on_list_scrolled))
+                            .child(self.render_list_pane(cx)),
+                    )
                     .child(self.render_detail_pane(cx)),
             )
             .child(self.render_footer())

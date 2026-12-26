@@ -1,4 +1,5 @@
 pub mod parser;
+pub mod pretty;
 pub mod query;
 pub mod timestamp;
 
@@ -118,13 +119,27 @@ pub struct LogEntry {
 impl LogEntry {
     /// Format the raw JSON on demand for the detail pane or clipboard copy,
     /// avoiding storing a pretty-printed copy for every line in memory.
+    ///
+    /// The original tokens are kept verbatim (number spelling, key order and
+    /// duplicate keys), so the result is the same document as the raw line.
     pub fn format_pretty_json(&self) -> String {
-        if !self.is_valid_json {
-            return self.raw_json.to_string();
+        self.format_pretty_json_capped(None).0
+    }
+
+    /// Like `format_pretty_json`, but stops after roughly `max_chars` characters
+    /// so displaying a huge line stays cheap. The flag tells whether text was cut.
+    pub fn format_pretty_json_capped(&self, max_chars: Option<usize>) -> (String, bool) {
+        if self.is_valid_json {
+            return pretty::pretty_print_raw_json(&self.raw_json, max_chars);
         }
-        serde_json::from_str::<Value>(&self.raw_json)
-            .and_then(|v| serde_json::to_string_pretty(&v))
-            .unwrap_or_else(|_| self.raw_json.to_string())
+        match max_chars {
+            Some(limit) if self.raw_json.len() > limit => {
+                let cut: String = self.raw_json.chars().take(limit).collect();
+                let truncated = cut.len() < self.raw_json.len();
+                (cut, truncated)
+            }
+            _ => (self.raw_json.to_string(), false),
+        }
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
