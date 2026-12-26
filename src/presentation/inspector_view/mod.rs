@@ -1,6 +1,7 @@
 mod actions;
 mod input_handler;
 mod render;
+mod row_text;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +19,7 @@ pub use actions::*;
 use crate::domain::{LogEntry, LogLevel};
 use crate::presentation::components::theme;
 use crate::presentation::search_input::SearchInputBuffer;
-use crate::usecase::port::{LogExporter, LogSource, LogUpdate};
+use crate::usecase::port::{FollowReceipt, LogExporter, LogSource, LogUpdate};
 use crate::usecase::session::{LogSession, PreparedEntries, filter_snapshot};
 
 enum PolledUpdate {
@@ -151,39 +152,41 @@ impl LogInspectorView {
                 cx.background_executor()
                     .timer(FILE_FOLLOW_POLL_INTERVAL)
                     .await;
+                // A (re)load re-reads the whole file, so polling while it runs is wasted work.
+                match this.update(cx, |view, _| view.loading) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
                 let source_for_poll = Arc::clone(&source);
                 let result = cx
                     .background_spawn(async move {
                         source_for_poll.poll_follow().map(|opt| {
-                            opt.map(|update| match update {
-                                LogUpdate::Replace(entries) => {
-                                    PolledUpdate::Replace(PreparedEntries::from_vec(entries))
-                                }
-                                other => PolledUpdate::Other(other),
+                            opt.map(|polled| {
+                                let update = match polled.update {
+                                    LogUpdate::Replace(entries) => {
+                                        PolledUpdate::Replace(PreparedEntries::from_vec(entries))
+                                    }
+                                    other => PolledUpdate::Other(other),
+                                };
+                                (update, polled.receipt)
                             })
                         })
                     })
                     .await;
                 let ok = this.update(cx, |view, cx| {
-                    if !view.follow_mode {
-                        return;
-                    }
                     match result {
-                        Ok(Some(PolledUpdate::Replace(prepared))) => {
-                            let label = view.source.label();
-                            let total = prepared.len();
-                            view.apply_replaced_entries(
-                                prepared,
-                                format!("File rotated/reloaded ({total} lines from {label})"),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                        Ok(Some(PolledUpdate::Other(update))) => {
-                            view.apply_log_update(update, cx);
-                            cx.notify();
+                        Ok(Some((update, receipt))) => {
+                            if view.follow_mode {
+                                view.apply_follow_update(update, receipt, cx);
+                            } else {
+                                Self::discard_follow_update(update, cx);
+                            }
                         }
                         Ok(None) => {}
+                        // A (re)load re-reads the file and reports its own errors, so a
+                        // transient poll error (e.g. mid-rotation) is not shown over it.
+                        Err(_) if !view.follow_mode || view.loading => {}
                         Err(err) => {
                             view.apply_log_update(LogUpdate::Error(err), cx);
                             cx.notify();
@@ -195,6 +198,49 @@ impl LogInspectorView {
                 }
             }
         }));
+    }
+
+    /// Apply an update returned by `LogSource::poll_follow`.
+    ///
+    /// The read position is committed only here, in the same step that shows the
+    /// update. An update that arrives while a (re)load is running, or whose read
+    /// position was superseded in the meantime, is dropped without committing, so
+    /// the source returns those lines again on a later poll instead of losing them (#44).
+    fn apply_follow_update(
+        &mut self,
+        update: PolledUpdate,
+        receipt: FollowReceipt,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.loading || !self.source.commit_follow(receipt) {
+            Self::discard_follow_update(update, cx);
+            return false;
+        }
+        match update {
+            PolledUpdate::Replace(prepared) => {
+                let label = self.source.label();
+                let total = prepared.len();
+                self.apply_replaced_entries(
+                    prepared,
+                    format!("File rotated/reloaded ({total} lines from {label})"),
+                    cx,
+                );
+            }
+            PolledUpdate::Other(update) => self.apply_log_update(update, cx),
+        }
+        cx.notify();
+        true
+    }
+
+    /// Drop a follow update that will not be shown. A `Replace` can hold a whole
+    /// file, so it is freed off the UI thread like replaced entries are.
+    fn discard_follow_update(update: PolledUpdate, cx: &mut Context<Self>) {
+        if let PolledUpdate::Replace(prepared) = update {
+            cx.background_spawn(async move {
+                drop(prepared);
+            })
+            .detach();
+        }
     }
 
     fn apply_replaced_entries(
@@ -285,6 +331,10 @@ impl LogInspectorView {
         if (self.has_loaded || self.loading) && !self.source.supports_reload() {
             self.status_message = "Reload is not supported for this source".into();
             cx.notify();
+            return;
+        }
+        // Loads are never run concurrently: the running one already returns the latest content.
+        if self.loading {
             return;
         }
         self.start_load_async(cx);

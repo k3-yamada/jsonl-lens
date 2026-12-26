@@ -16,6 +16,18 @@ pub enum LogUpdate {
     Error(String),
 }
 
+/// Receipt for a follow update whose read position is not committed yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowReceipt(pub u64);
+
+/// An update returned by `LogSource::poll_follow` together with the receipt that
+/// commits its read position once the update has actually been applied.
+#[derive(Debug)]
+pub struct FollowUpdate {
+    pub update: LogUpdate,
+    pub receipt: FollowReceipt,
+}
+
 /// Outbound port for loading structured log entries from any source
 /// (local file, built-in sample, streaming stdin, etc.).
 pub trait LogSource: Send + Sync + 'static {
@@ -48,8 +60,20 @@ pub trait LogSource: Send + Sync + 'static {
     }
 
     /// Poll for incremental updates (appends or truncation/rotation) when following.
-    fn poll_follow(&self) -> Result<Option<LogUpdate>, String> {
+    ///
+    /// Polling never consumes input by itself: the caller must pass the returned
+    /// receipt to `commit_follow` when it applies the update. An update that is
+    /// dropped (stale, cancelled, or superseded by a reload) is simply read again
+    /// by a later poll, so no line is lost.
+    fn poll_follow(&self) -> Result<Option<FollowUpdate>, String> {
         Ok(None)
+    }
+
+    /// Commit the read position of an update returned by `poll_follow`.
+    /// Returns `false` when the receipt is stale (the position changed after the
+    /// poll, e.g. through a reload); the caller must then discard the update.
+    fn commit_follow(&self, _receipt: FollowReceipt) -> bool {
+        true
     }
 }
 
