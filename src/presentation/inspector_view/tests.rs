@@ -1033,3 +1033,61 @@ async fn follow_updates_racing_with_reload_are_neither_lost_nor_duplicated(
     assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 4);
     assert!(file_source.poll_follow().unwrap().is_none());
 }
+
+#[gpui::test]
+async fn detail_pane_keeps_field_value_visible_for_long_keys(cx: &mut TestAppContext) {
+    use gpui::px;
+
+    let long_val_key = "k8s.pod.labels.app.kubernetes.io/another-very-long-key-for-long-values";
+    let long_key = "k8s.pod.labels.app.kubernetes.io/very-long-key-name-that-does-not-fit!";
+    assert_eq!(long_val_key.len(), 70);
+    assert_eq!(long_key.len(), 70);
+    let long_value = "x".repeat(80);
+    let line = format!(
+        r#"{{"level":"INFO","msg":"m","{long_key}":"web-frontend","{long_val_key}":"{long_value}"}}"#
+    );
+    let source: Arc<dyn LogSource> = Arc::new(StdinLogSource::from_string(line));
+    let (mut cx, _view) = open_inspector_window(source, None, cx).await;
+
+    if cfg!(debug_assertions) {
+        let detail = cx
+            .debug_bounds("detail-pane")
+            .expect("detail-pane bounds should be recorded");
+        for (ix, (key_sel, val_sel)) in [
+            ("field-key-0", "field-value-0"),
+            ("field-key-1", "field-value-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = cx
+                .debug_bounds(key_sel)
+                .expect("field-key bounds should be recorded");
+            let val = cx
+                .debug_bounds(val_sel)
+                .expect("field-value bounds should be recorded");
+            assert!(
+                key.size.width <= px(180.5),
+                "expected key {ix} width capped at 180px, got {:?}",
+                key.size.width
+            );
+            assert!(
+                val.size.width > px(50.),
+                "expected visible value {ix} width > 50px, got {:?}",
+                val.size.width
+            );
+            assert!(
+                val.left() >= key.right(),
+                "expected value {ix} left {:?} >= key right {:?}",
+                val.left(),
+                key.right()
+            );
+            assert!(
+                val.right() <= detail.right(),
+                "expected value {ix} right {:?} <= detail right {:?}",
+                val.right(),
+                detail.right()
+            );
+        }
+    }
+}

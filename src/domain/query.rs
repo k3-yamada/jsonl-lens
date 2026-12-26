@@ -1,4 +1,4 @@
-use crate::domain::LogEntry;
+use crate::domain::{FieldMatch, LogEntry};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedQuery {
@@ -14,7 +14,15 @@ struct QueryToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueryMatcher {
     FullText(String),
-    Field { key: String, value: String },
+    Field {
+        key: String,
+        value: String,
+        /// Full lowercased text for unquoted `key:value` tokens, used only when
+        /// `matches_field_query` returns `FieldMatch::KeyAbsent` so values like
+        /// `localhost:8080` match message text without slowing or loosening
+        /// existing field filters (#53).
+        fallback_full_text: Option<String>,
+    },
 }
 
 impl ParsedQuery {
@@ -36,7 +44,17 @@ impl ParsedQuery {
         self.tokens.iter().all(|token| {
             let matched = match &token.matcher {
                 QueryMatcher::FullText(needle) => entry.matches_full_text(needle),
-                QueryMatcher::Field { key, value } => entry.matches_field_query(key, value),
+                QueryMatcher::Field {
+                    key,
+                    value,
+                    fallback_full_text,
+                } => match entry.matches_field_query(key, value) {
+                    FieldMatch::Matched => true,
+                    FieldMatch::KeyPresent => false,
+                    FieldMatch::KeyAbsent => fallback_full_text
+                        .as_deref()
+                        .is_some_and(|raw| entry.matches_full_text(raw)),
+                },
             };
             if token.negated { !matched } else { matched }
         })
@@ -51,7 +69,7 @@ impl ParsedQuery {
             !token.negated
                 && matches!(
                     &token.matcher,
-                    QueryMatcher::Field { key: k, value: v }
+                    QueryMatcher::Field { key: k, value: v, .. }
                         if k == &target_key && v == &target_value
                 )
         })
@@ -297,11 +315,19 @@ fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
             return None;
         }
 
+        let all_unquoted = slice
+            .iter()
+            .all(|atom| matches!(atom, PieceAtom::Char(_, false)));
+        let fallback_full_text = (matches!(slice[idx], PieceAtom::Char(':', false))
+            && all_unquoted)
+            .then(|| extract_chars(slice).to_ascii_lowercase());
+
         return Some(QueryToken {
             negated,
             matcher: QueryMatcher::Field {
                 key: key.to_ascii_lowercase(),
                 value: value.to_ascii_lowercase(),
+                fallback_full_text,
             },
         });
     }
@@ -510,5 +536,67 @@ mod tests {
         }
         assert_eq!(format_field_filter_token("200", "5"), r#""200":5"#);
         assert_eq!(format_field_filter_token("status", "504"), "status:504");
+    }
+
+    #[test]
+    fn unquoted_colon_falls_back_to_full_text_only_when_field_key_is_absent() {
+        let host_in_msg = parse_line(
+            1,
+            r#"{"level":"ERROR","msg":"connect localhost:8080 refused"}"#,
+        );
+        let ipv4_in_msg = parse_line(2, r#"{"level":"INFO","msg":"listen 127.0.0.1:8080"}"#);
+        let redis_in_msg = parse_line(3, r#"{"level":"WARN","msg":"dial redis:6379 timeout"}"#);
+        let db_in_msg = parse_line(
+            4,
+            r#"{"level":"WARN","msg":"dial db.internal:5432 failed"}"#,
+        );
+        let caller_field = parse_line(
+            5,
+            r#"{"level":"ERROR","caller":"app/main.go:42","msg":"panic"}"#,
+        );
+        let unrelated = parse_line(6, r#"{"level":"INFO","msg":"healthy"}"#);
+        let literal_field = parse_line(7, r#"{"level":"INFO","localhost":8080,"msg":"ok"}"#);
+        let wrong_status = parse_line(8, r#"{"status":200,"msg":"saw status:504"}"#);
+        let malformed_alias = parse_line(9, r#"level:error raw line"#);
+        let service_in_msg = parse_line(10, r#"{"msg":"service:checkout"}"#);
+        let ts_in_msg = parse_line(11, r#"{"msg":"ts:2026"}"#);
+        let msg_in_other = parse_line(12, r#"{"msg":"bar","note":"msg:foo"}"#);
+
+        // Unquoted host:port / file:line match message or field values when key is absent.
+        for (query, hit) in [
+            ("localhost:8080", &host_in_msg),
+            ("127.0.0.1:8080", &ipv4_in_msg),
+            ("redis:6379", &redis_in_msg),
+            ("db.internal:5432", &db_in_msg),
+            ("app/main.go:42", &caller_field),
+        ] {
+            assert!(hit.matches_query(query), "expected `{query}` to match");
+            assert!(
+                !unrelated.matches_query(query),
+                "expected `{query}` not to match unrelated entry"
+            );
+        }
+
+        // Negation applies to the fallback match too.
+        assert!(!host_in_msg.matches_query("-localhost:8080"));
+        assert!(unrelated.matches_query("-localhost:8080"));
+
+        // Actual matching field still matches.
+        assert!(literal_field.matches_query("localhost:8080"));
+
+        // Present field key with a different value must NOT fall back to full-text.
+        assert!(!wrong_status.matches_query("status:504"));
+        assert!(wrong_status.matches_query("-status:504"));
+
+        // Built-in normalized aliases must NOT fall back to full-text.
+        assert!(!malformed_alias.matches_query("level:error"));
+        assert!(!service_in_msg.matches_query("service:checkout"));
+        assert!(!ts_in_msg.matches_query("ts:2026"));
+        assert!(!msg_in_other.matches_query("msg:foo"));
+
+        // Explicit `=` and quoted key/value stay strict field-only filters.
+        assert!(!host_in_msg.matches_query("localhost=8080"));
+        assert!(!host_in_msg.matches_query(r#""localhost":8080"#));
+        assert!(!host_in_msg.matches_query(r#"localhost:"8080""#));
     }
 }

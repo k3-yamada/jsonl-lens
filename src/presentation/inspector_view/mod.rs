@@ -1,7 +1,6 @@
 mod actions;
 mod input_handler;
 mod render;
-mod row_text;
 #[cfg(test)]
 mod tests;
 

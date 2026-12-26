@@ -74,7 +74,11 @@ fn parse_line_with_flags(line_number: usize, raw_line: &str, has_invalid_utf8: b
             level_raw: None,
             target: None,
             target_key: None,
-            message: format_compact_value(&other).into_boxed_str(),
+            message: if value_contains_f64(&other) && contains_long_digit_run(trimmed) {
+                trimmed.into()
+            } else {
+                format_compact_value(&other).into_boxed_str()
+            },
             message_key: None,
             fields: Box::new([]),
             raw_json: trimmed.into(),
@@ -110,27 +114,35 @@ fn parse_object_entry(
 
     // Numbers outside `u64`/`i64` or with more digits than `f64` holds would be
     // shown in a different spelling. Only lines with a long digit run can contain
-    // one, so the exact spellings are collected just for those lines (#48).
+    // one, so the exact spellings are collected just for those lines (#48, #53).
     // Only numbers that `serde_json` had to store as `f64` can differ from the
     // raw text, so lines without one (string IDs, `u64` timestamps) skip the
     // extra pass even when they contain long digit runs.
-    let has_f64_number = flattened
-        .iter()
-        .any(|(_, value)| matches!(value, Value::Number(number) if number.is_f64()));
+    let has_f64_number = flattened.iter().any(|(_, value)| value_contains_f64(value));
     let exact_numbers = (has_f64_number && contains_long_digit_run(trimmed)).then(|| {
         let mut exact = HashMap::new();
         collect_exact_number_texts(trimmed, "", 0, &mut exact);
         exact
     });
     let display_value = |key: &str, value: &Value| -> String {
-        if let (Value::Number(number), Some(exact)) = (value, exact_numbers.as_ref())
+        if let Some(exact) = exact_numbers.as_ref()
             && let Some(raw_text) = exact.get(key)
         {
-            let parsed_text = number.to_string();
-            if !decimal_text_eq(raw_text, &parsed_text) {
-                return (*raw_text).to_string();
+            match value {
+                Value::Number(number) => {
+                    let parsed_text = number.to_string();
+                    if !decimal_text_eq(raw_text, &parsed_text) {
+                        return (*raw_text).to_string();
+                    }
+                    return parsed_text;
+                }
+                Value::Array(_) | Value::Object(_)
+                    if value_contains_f64(value) && contains_long_digit_run(raw_text) =>
+                {
+                    return (*raw_text).to_string();
+                }
+                _ => {}
             }
-            return parsed_text;
         }
         format_compact_value(value)
     };
@@ -146,7 +158,7 @@ fn parse_object_entry(
             consumed[0] = Some(idx);
             (
                 Some(intern_meta_key(key)),
-                Some(format_compact_value(val).into_boxed_str()),
+                Some(display_value(key, val).into_boxed_str()),
             )
         }
         None => (None, None),
@@ -163,7 +175,7 @@ fn parse_object_entry(
                 LogLevel::from_value(val),
                 Some((
                     intern_meta_key(key),
-                    format_compact_value(val).into_boxed_str(),
+                    display_value(key, val).into_boxed_str(),
                 )),
             )
         }
@@ -187,14 +199,14 @@ fn parse_object_entry(
             consumed[2] = Some(idx);
             (
                 Some(intern_meta_key(key)),
-                Some(format_compact_value(val).into_boxed_str()),
+                Some(display_value(key, val).into_boxed_str()),
             )
         }
         None => (
             None,
             map.get("service")
                 .filter(|v| is_present(v))
-                .map(|v| format_compact_value(v).into_boxed_str()),
+                .map(|v| display_value("service", v).into_boxed_str()),
         ),
     };
 
@@ -218,16 +230,16 @@ fn parse_object_entry(
             consumed[3] = Some(idx);
             (
                 Some(intern_meta_key(key)),
-                format_compact_value(val).into_boxed_str(),
+                display_value(key, val).into_boxed_str(),
             )
         }
         None => {
             // A `null` fallback is skipped like a `null` candidate above.
             let fallback = ["event", "error", "err"]
                 .into_iter()
-                .filter_map(|key| map.get(key))
-                .find(|v| is_present(v))
-                .map(|v| format_compact_value(v).into_boxed_str())
+                .filter_map(|key| map.get(key).map(|v| (key, v)))
+                .find(|(_, v)| is_present(v))
+                .map(|(key, v)| display_value(key, v).into_boxed_str())
                 .unwrap_or_else(|| trimmed.into());
             (None, fallback)
         }
@@ -375,8 +387,18 @@ fn contains_long_digit_run(line: &str) -> bool {
     false
 }
 
-/// Collect the original spelling of every number in `raw` (a JSON object),
-/// keyed by the same flattened key that `flatten_object` produces.
+fn value_contains_f64(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_f64(),
+        Value::Array(items) => items.iter().any(value_contains_f64),
+        Value::Object(map) => map.values().any(value_contains_f64),
+        _ => false,
+    }
+}
+
+/// Collect the original spelling of every number, array, or depth-capped object
+/// in `raw` (a JSON object), keyed by the same flattened key that
+/// `flatten_object` produces.
 fn collect_exact_number_texts<'a>(
     raw: &'a str,
     prefix: &str,
@@ -395,7 +417,14 @@ fn collect_exact_number_texts<'a>(
         };
         match text.as_bytes().first() {
             Some(b'{') if depth < MAX_NEST_DEPTH => {
+                if depth == 0 && matches!(full_key.as_str(), "service" | "event" | "error" | "err")
+                {
+                    out.insert(full_key.clone(), text);
+                }
                 collect_exact_number_texts(text, &full_key, depth + 1, out);
+            }
+            Some(b'[' | b'{') => {
+                out.insert(full_key, text);
             }
             Some(b) if b.is_ascii_digit() || *b == b'-' => {
                 out.insert(full_key, text);
@@ -494,6 +523,65 @@ mod tests {
         let pretty = entry.format_pretty_json();
         assert!(pretty.contains("\"id\": 12345678901234567890123,"));
         assert!(pretty.contains("\"a\": 1.10,"));
+    }
+
+    #[test]
+    fn preserves_exact_numbers_in_arrays_metadata_and_top_level_values() {
+        let with_big_array = parse_line(
+            1,
+            r#"{"ids":[12345678901234567890123,0.12345678901234567890],"msg":"x"}"#,
+        );
+        let ids = with_big_array
+            .fields
+            .iter()
+            .find(|(k, _)| k.as_ref() == "ids")
+            .map(|(_, v)| v.as_ref());
+        assert_eq!(
+            ids,
+            Some("[12345678901234567890123,0.12345678901234567890]")
+        );
+        assert!(with_big_array.matches_query("ids:12345678901234567890123"));
+
+        // Normal integer arrays stay compactly serialized without needing raw text.
+        let normal_array = parse_line(
+            2,
+            r#"{"ids":[1,2,3],"big":12345678901234567890123,"msg":"x"}"#,
+        );
+        let normal_ids = normal_array
+            .fields
+            .iter()
+            .find(|(k, _)| k.as_ref() == "ids")
+            .map(|(_, v)| v.as_ref());
+        assert_eq!(normal_ids, Some("[1,2,3]"));
+
+        // Consumed metadata numbers keep exact spelling too.
+        let meta_nums = parse_line(
+            3,
+            r#"{"message":12345678901234567890123,"timestamp":12345678901234567890123}"#,
+        );
+        assert_eq!(meta_nums.message.as_ref(), "12345678901234567890123");
+        assert_eq!(
+            meta_nums.timestamp.as_deref(),
+            Some("12345678901234567890123")
+        );
+
+        // Top-level non-object JSON arrays with oversized numbers keep raw spelling.
+        let top_level = parse_line(4, r#"[12345678901234567890123]"#);
+        assert_eq!(top_level.message.as_ref(), "[12345678901234567890123]");
+
+        // Object fallbacks (e.g. `error` object without `message`) keep exact numbers.
+        let fallback_obj = parse_line(
+            5,
+            r#"{"level":"error","error":{"id":12345678901234567890123}}"#,
+        );
+        assert_eq!(
+            fallback_obj.message.as_ref(),
+            r#"{"id":12345678901234567890123}"#
+        );
+
+        // Top-level scalar oversized number keeps raw spelling.
+        let top_level_scalar = parse_line(6, "12345678901234567890123");
+        assert_eq!(top_level_scalar.message.as_ref(), "12345678901234567890123");
     }
 
     #[test]

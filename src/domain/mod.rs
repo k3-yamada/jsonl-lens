@@ -116,6 +116,17 @@ pub struct LogEntry {
     pub has_invalid_utf8: bool,
 }
 
+/// Result of matching a structured `key:value` query against a single log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldMatch {
+    Matched,
+    /// The queried key (or a built-in alias) exists on this entry (or is always
+    /// treated as a field filter), so callers must not fall back to full-text.
+    KeyPresent,
+    /// No field matched the queried key and it is not a built-in alias.
+    KeyAbsent,
+}
+
 impl LogEntry {
     /// Format the raw JSON on demand for the detail pane or clipboard copy,
     /// avoiding storing a pretty-printed copy for every line in memory.
@@ -179,59 +190,103 @@ impl LogEntry {
         })
     }
 
-    pub(crate) fn matches_field_query(&self, key_lower: &str, val_lower: &str) -> bool {
+    pub(crate) fn matches_field_query(&self, key_lower: &str, val_lower: &str) -> FieldMatch {
+        let mut key_present = false;
+
         // 1. Check consumed original keys (exact key or parent prefix at `.` boundary).
         if let (Some(k), Some(v)) = (self.timestamp_key.as_deref(), self.timestamp.as_deref())
             && key_matches_or_prefix(k, key_lower)
-            && value_matches(v, val_lower)
         {
-            return true;
+            key_present = true;
+            if value_matches(v, val_lower) {
+                return FieldMatch::Matched;
+            }
         }
         if let Some((k, v)) = &self.level_raw
             && key_matches_or_prefix(k, key_lower)
-            && value_matches(v, val_lower)
         {
-            return true;
+            key_present = true;
+            if value_matches(v, val_lower) {
+                return FieldMatch::Matched;
+            }
         }
         if let (Some(k), Some(v)) = (self.target_key.as_deref(), self.target.as_deref())
             && key_matches_or_prefix(k, key_lower)
-            && value_matches(v, val_lower)
         {
-            return true;
+            key_present = true;
+            if value_matches(v, val_lower) {
+                return FieldMatch::Matched;
+            }
         }
         if let Some(k) = self.message_key.as_deref()
             && key_matches_or_prefix(k, key_lower)
-            && value_matches(&self.message, val_lower)
         {
-            return true;
+            key_present = true;
+            if value_matches(&self.message, val_lower) {
+                return FieldMatch::Matched;
+            }
         }
 
         // 2. Check structured fields (also matching `fields.<key>` when unprefixed during parsing).
         let unprefixed_query = key_lower.strip_prefix("fields.");
-        if self.fields.iter().any(|(k, v)| {
+        for (k, v) in &self.fields {
             let matched_key = key_matches_or_prefix(k, key_lower)
                 || unprefixed_query.is_some_and(|uq| key_matches_or_prefix(k, uq));
-            matched_key && value_matches(v, val_lower)
-        }) {
-            return true;
+            if matched_key {
+                key_present = true;
+                if value_matches(v, val_lower) {
+                    return FieldMatch::Matched;
+                }
+            }
         }
 
         // 3. Fall back to normalized aliases.
         if val_lower.is_empty() {
-            return false;
+            return if key_present {
+                FieldMatch::KeyPresent
+            } else {
+                FieldMatch::KeyAbsent
+            };
         }
         match key_lower {
-            "level" | "lvl" | "severity" => contains_ascii_icase(self.level.label(), val_lower),
-            "target" | "service" => self
-                .target
-                .as_deref()
-                .is_some_and(|t| contains_ascii_icase(t, val_lower)),
-            "msg" | "message" => contains_ascii_icase(&self.message, val_lower),
-            "timestamp" | "time" | "ts" => self
-                .timestamp
-                .as_deref()
-                .is_some_and(|t| contains_ascii_icase(t, val_lower)),
-            _ => false,
+            "level" | "lvl" | "severity" => {
+                if contains_ascii_icase(self.level.label(), val_lower) {
+                    FieldMatch::Matched
+                } else {
+                    FieldMatch::KeyPresent
+                }
+            }
+            "target" | "service" => {
+                if self
+                    .target
+                    .as_deref()
+                    .is_some_and(|t| contains_ascii_icase(t, val_lower))
+                {
+                    FieldMatch::Matched
+                } else {
+                    FieldMatch::KeyPresent
+                }
+            }
+            "msg" | "message" => {
+                if contains_ascii_icase(&self.message, val_lower) {
+                    FieldMatch::Matched
+                } else {
+                    FieldMatch::KeyPresent
+                }
+            }
+            "timestamp" | "time" | "ts" => {
+                if self
+                    .timestamp
+                    .as_deref()
+                    .is_some_and(|t| contains_ascii_icase(t, val_lower))
+                {
+                    FieldMatch::Matched
+                } else {
+                    FieldMatch::KeyPresent
+                }
+            }
+            _ if key_present => FieldMatch::KeyPresent,
+            _ => FieldMatch::KeyAbsent,
         }
     }
 }

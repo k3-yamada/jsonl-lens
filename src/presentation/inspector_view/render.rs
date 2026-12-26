@@ -9,15 +9,14 @@ use super::actions::{
     CopyRawLine, CopySelectedJson, ExportFiltered, ReloadFile, ResetFilters, ToggleFollow,
     ToggleInvalidOnly,
 };
-use super::row_text::{ROW_PREVIEW_MAX_CHARS, line_number_column_width, single_line_preview};
 use crate::domain::LogLevel;
 use crate::domain::timestamp::format_short_timestamp;
 use crate::presentation::components::{
     KeyHint, LevelBadge, StatusTag, action_button, level_colors, theme,
 };
 use crate::presentation::display_text::{
-    DETAIL_FIELDS_MAX, DETAIL_TEXT_MAX_CHARS, FIELD_TEXT_MAX_CHARS, payload_truncation_note,
-    truncate_for_display,
+    DETAIL_FIELDS_MAX, DETAIL_TEXT_MAX_CHARS, FIELD_TEXT_MAX_CHARS, ROW_PREVIEW_MAX_CHARS,
+    line_number_column_width, payload_truncation_note, single_line_preview, truncate_for_display,
 };
 
 /// Text that fits in the search box, in half-width character units (ASCII = 1,
@@ -568,6 +567,7 @@ impl LogInspectorView {
 
         div()
             .id("detail-pane")
+            .debug_selector(|| "detail-pane".to_string())
             .w(px(440.))
             .flex_shrink_0()
             .h_full()
@@ -697,6 +697,7 @@ impl LogInspectorView {
                                         .hover(|s| s.bg(rgb(theme::BG_SURFACE0)))
                                         .cursor_pointer()
                                         .flex()
+                                        .items_start()
                                         .justify_between()
                                         .gap_3()
                                         .text_xs()
@@ -722,12 +723,22 @@ impl LogInspectorView {
                                         ))
                                         .child(
                                             div()
-                                                .text_color(rgb(theme::BLUE))
+                                                .debug_selector(move || format!("field-key-{ix}"))
+                                                .max_w(px(180.))
                                                 .flex_shrink_0()
+                                                .truncate()
+                                                .text_color(rgb(theme::BLUE))
                                                 .child(k),
                                         )
                                         .child(
-                                            div().text_color(rgb(theme::GREEN)).min_w_0().child(v),
+                                            div()
+                                                .debug_selector(move || format!("field-value-{ix}"))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_right()
+                                                .text_color(rgb(theme::GREEN))
+                                                .child(v),
                                         )
                                 }))
                                 .when(hidden_fields > 0, |this| {
