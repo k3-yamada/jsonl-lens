@@ -258,6 +258,37 @@ impl SearchInputBuffer {
         )
     }
 
+    /// Like `display_parts`, but shortened to `max_width_units` so the whole
+    /// input stays on one line of a fixed-width box and the cursor (or the
+    /// selection / IME composition) is always visible (#49). Text hidden on
+    /// either side is marked with an ellipsis. Width is counted in half-width
+    /// units: ASCII is 1, everything else 2.
+    pub fn display_parts_within(
+        &self,
+        max_width_units: usize,
+    ) -> (String, Option<(String, bool)>, String) {
+        let (before, mid, after) = self.display_parts();
+
+        // A selection or composition wider than the box: show its end, where the
+        // cursor normally is.
+        if let Some((text, is_marked)) = &mid
+            && display_width(text) + 1 > max_width_units
+        {
+            let visible = fit_tail(text, max_width_units.saturating_sub(1));
+            return (String::new(), Some((visible, *is_marked)), String::new());
+        }
+
+        let mid_width = mid.as_ref().map_or(0, |(text, _)| display_width(text));
+        // One unit is reserved for the cursor bar.
+        let available = max_width_units.saturating_sub(mid_width + 1);
+        // Text after the cursor keeps up to a quarter of the box, so the cursor
+        // is shown with some context on both sides.
+        let after_quota = display_width(&after).min(max_width_units / 4);
+        let before = fit_tail(&before, available.saturating_sub(after_quota));
+        let after = fit_head(&after, available.saturating_sub(display_width(&before)));
+        (before, mid, after)
+    }
+
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         let start = offset_from_utf16(&self.text, range_utf16.start);
         let end = offset_from_utf16(&self.text, range_utf16.end);
@@ -293,6 +324,56 @@ fn sanitize_single_line(raw: &str) -> String {
         }
     }
     out
+}
+
+const ELLIPSIS: char = '\u{2026}';
+
+/// `text` if it fits in `units`, otherwise an ellipsis plus its longest tail that fits.
+fn fit_tail(text: &str, units: usize) -> String {
+    if display_width(text) <= units {
+        return text.to_string();
+    }
+    let budget = units.saturating_sub(1);
+    let mut width = 0usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        width += char_display_width(ch);
+        if width > budget {
+            break;
+        }
+        start = idx;
+    }
+    format!("{ELLIPSIS}{}", &text[start..])
+}
+
+/// `text` if it fits in `units`, otherwise its longest head that fits plus an ellipsis.
+fn fit_head(text: &str, units: usize) -> String {
+    if display_width(text) <= units {
+        return text.to_string();
+    }
+    let budget = units.saturating_sub(1);
+    let mut width = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        width += char_display_width(ch);
+        if width > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    format!("{}{ELLIPSIS}", &text[..end])
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() || ch == ELLIPSIS {
+        1
+    } else {
+        2
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -405,5 +486,77 @@ mod tests {
         assert_eq!(buf.selected_range(), 1..6);
         assert_eq!(&buf.text()[buf.selected_range()], "bcdef");
         assert!(buf.utf16_selection().reversed);
+    }
+
+    #[test]
+    fn long_input_keeps_the_cursor_visible_in_a_fixed_width_box() {
+        let mut buf = SearchInputBuffer::new();
+
+        // Short input is shown unchanged.
+        buf.set_text("level:error");
+        assert_eq!(
+            buf.display_parts_within(50),
+            ("level:error".to_string(), None, String::new())
+        );
+
+        // Cursor at the end of a long query: the tail is shown after an ellipsis.
+        let long = "service:api level:error message:short timestamp:2026 region:tokyo -debug END";
+        buf.set_text(long);
+        let (before, mid, after) = buf.display_parts_within(50);
+        assert!(mid.is_none() && after.is_empty());
+        assert!(before.starts_with('\u{2026}'));
+        assert!(before.ends_with("-debug END"));
+        assert!(before.chars().count() <= 49);
+        assert!(long.ends_with(before.trim_start_matches('\u{2026}')));
+
+        // Cursor moved back into the middle: text right before the cursor is shown.
+        for _ in 0.." -debug END".len() {
+            buf.move_left(false);
+        }
+        let (before, _, after) = buf.display_parts_within(50);
+        assert!(before.ends_with("region:tokyo"));
+        assert_eq!(after, " -debug END");
+
+        // Cursor at the start: nothing is hidden on the left, and the text after
+        // the cursor is cut to the box so it cannot wrap onto a second line.
+        buf.move_home(false);
+        let (before, _, after) = buf.display_parts_within(50);
+        assert_eq!(before, "");
+        assert!(after.starts_with("service:api level:error"));
+        assert!(after.ends_with('\u{2026}'));
+        assert_eq!(after.chars().count(), 49);
+
+        // Cursor in the middle of a long input: both sides are cut, and the
+        // whole line still fits the box.
+        for _ in 0..30 {
+            buf.move_right(false);
+        }
+        let (before, _, after) = buf.display_parts_within(50);
+        assert!(before.ends_with("service:api level:error messag"));
+        assert!(after.starts_with("e:short") && after.ends_with('\u{2026}'));
+        assert!(before.chars().count() + after.chars().count() < 50);
+
+        // Full-width characters count double, and are cut on char boundaries.
+        buf.set_text("\u{3042}".repeat(60));
+        let (before, _, _) = buf.display_parts_within(50);
+        assert!(before.starts_with('\u{2026}'));
+        assert_eq!(before.chars().count(), 1 + 24);
+
+        // A selection reaching the cursor stays visible together with its left context.
+        buf.set_text(long);
+        buf.move_left(true);
+        buf.move_left(true);
+        buf.move_left(true);
+        let (before, mid, _) = buf.display_parts_within(50);
+        assert_eq!(mid, Some(("END".to_string(), false)));
+        assert!(before.ends_with("-debug "));
+
+        // A selection wider than the box shows its end.
+        buf.move_home(true);
+        let (before, mid, after) = buf.display_parts_within(50);
+        let (selected, _) = mid.expect("selection");
+        assert!(before.is_empty() && after.is_empty());
+        assert!(selected.starts_with('\u{2026}') && selected.ends_with("-debug END"));
+        assert_eq!(selected.chars().count(), 49);
     }
 }
