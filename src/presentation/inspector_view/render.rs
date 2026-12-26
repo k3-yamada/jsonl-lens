@@ -14,6 +14,10 @@ use crate::presentation::components::{
     KeyHint, LevelBadge, StatusTag, action_button, level_colors, theme,
 };
 
+/// Text that fits in the search box, in half-width character units (ASCII = 1,
+/// full-width = 2). The box is 360px wide and uses the extra-small text size.
+const SEARCH_BOX_WIDTH_UNITS: usize = 50;
+
 const LEVEL_PILLS: [(&str, LogLevel, bool); 6] = [
     ("pill-err", LogLevel::Error, false),
     ("pill-warn", LogLevel::Warn, false),
@@ -247,7 +251,9 @@ impl LogInspectorView {
                 .child(placeholder)
                 .into_any_element()
         } else if self.search_focused {
-            let (before, mid, after) = self.search_input.display_parts();
+            let (before, mid, after) = self
+                .search_input
+                .display_parts_within(SEARCH_BOX_WIDTH_UNITS);
             div()
                 .flex()
                 .items_center()
@@ -274,6 +280,7 @@ impl LogInspectorView {
                 .into_any_element()
         } else {
             div()
+                .truncate()
                 .text_color(rgb(theme::TEXT_PRIMARY))
                 .child(self.search_input.text().to_string())
                 .into_any_element()

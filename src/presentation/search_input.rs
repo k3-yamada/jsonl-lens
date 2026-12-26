@@ -258,6 +258,39 @@ impl SearchInputBuffer {
         )
     }
 
+    /// Like `display_parts`, but drops text from the left of the cursor when the
+    /// input is wider than `max_width_units`, so the cursor (or the selection /
+    /// IME composition) always stays visible in a fixed-width box (#49).
+    /// A leading ellipsis marks the hidden text. Width is counted in half-width
+    /// units: ASCII is 1, everything else 2.
+    pub fn display_parts_within(
+        &self,
+        max_width_units: usize,
+    ) -> (String, Option<(String, bool)>, String) {
+        let (before, mid, after) = self.display_parts();
+        let mid_width = mid.as_ref().map_or(0, |(text, _)| display_width(text));
+        // One unit is reserved for the cursor bar or the ellipsis.
+        let budget = max_width_units.saturating_sub(mid_width + 1);
+        if display_width(&before) <= budget {
+            return (before, mid, after);
+        }
+
+        let mut kept_width = 0usize;
+        let mut start = before.len();
+        for (idx, ch) in before.char_indices().rev() {
+            let width = char_display_width(ch);
+            if kept_width + width > budget.saturating_sub(1) {
+                break;
+            }
+            kept_width += width;
+            start = idx;
+        }
+        let mut visible = String::with_capacity(before.len() - start + 3);
+        visible.push('\u{2026}');
+        visible.push_str(&before[start..]);
+        (visible, mid, after)
+    }
+
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         let start = offset_from_utf16(&self.text, range_utf16.start);
         let end = offset_from_utf16(&self.text, range_utf16.end);
@@ -293,6 +326,14 @@ fn sanitize_single_line(raw: &str) -> String {
         }
     }
     out
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -405,5 +446,56 @@ mod tests {
         assert_eq!(buf.selected_range(), 1..6);
         assert_eq!(&buf.text()[buf.selected_range()], "bcdef");
         assert!(buf.utf16_selection().reversed);
+    }
+
+    #[test]
+    fn long_input_keeps_the_cursor_visible_in_a_fixed_width_box() {
+        let mut buf = SearchInputBuffer::new();
+
+        // Short input is shown unchanged.
+        buf.set_text("level:error");
+        assert_eq!(
+            buf.display_parts_within(50),
+            ("level:error".to_string(), None, String::new())
+        );
+
+        // Cursor at the end of a long query: the tail is shown after an ellipsis.
+        let long = "service:api level:error message:short timestamp:2026 region:tokyo -debug END";
+        buf.set_text(long);
+        let (before, mid, after) = buf.display_parts_within(50);
+        assert!(mid.is_none() && after.is_empty());
+        assert!(before.starts_with('\u{2026}'));
+        assert!(before.ends_with("-debug END"));
+        assert!(before.chars().count() <= 49);
+        assert!(long.ends_with(before.trim_start_matches('\u{2026}')));
+
+        // Cursor moved back into the middle: text right before the cursor is shown.
+        for _ in 0.." -debug END".len() {
+            buf.move_left(false);
+        }
+        let (before, _, after) = buf.display_parts_within(50);
+        assert!(before.ends_with("region:tokyo"));
+        assert_eq!(after, " -debug END");
+
+        // Cursor at the start: nothing is hidden on the left.
+        buf.move_home(false);
+        let (before, _, after) = buf.display_parts_within(50);
+        assert_eq!(before, "");
+        assert_eq!(after, long);
+
+        // Full-width characters count double, and are cut on char boundaries.
+        buf.set_text("\u{3042}".repeat(60));
+        let (before, _, _) = buf.display_parts_within(50);
+        assert!(before.starts_with('\u{2026}'));
+        assert_eq!(before.chars().count(), 1 + 24);
+
+        // A selection reaching the cursor stays visible together with its left context.
+        buf.set_text(long);
+        buf.move_left(true);
+        buf.move_left(true);
+        buf.move_left(true);
+        let (before, mid, _) = buf.display_parts_within(50);
+        assert_eq!(mid, Some(("END".to_string(), false)));
+        assert!(before.ends_with("-debug "));
     }
 }

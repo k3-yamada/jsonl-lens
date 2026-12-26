@@ -109,6 +109,7 @@ fn parse_object_entry(
     let (timestamp_key, timestamp) = match take_first_entry(
         &flattened,
         &["timestamp", "time", "ts", "@timestamp", "datetime", "date"],
+        is_present,
     ) {
         Some((idx, key, val)) => {
             consumed[0] = Some(idx);
@@ -120,20 +121,23 @@ fn parse_object_entry(
         None => (None, None),
     };
 
-    let (level, level_raw) =
-        match take_first_entry(&flattened, &["level", "severity", "lvl", "log.level"]) {
-            Some((idx, key, val)) => {
-                consumed[1] = Some(idx);
-                (
-                    LogLevel::from_value(val),
-                    Some((
-                        intern_meta_key(key),
-                        format_compact_value(val).into_boxed_str(),
-                    )),
-                )
-            }
-            None => (LogLevel::Unknown, None),
-        };
+    let (level, level_raw) = match take_first_entry(
+        &flattened,
+        &["level", "severity", "lvl", "log.level"],
+        is_usable_level,
+    ) {
+        Some((idx, key, val)) => {
+            consumed[1] = Some(idx);
+            (
+                LogLevel::from_value(val),
+                Some((
+                    intern_meta_key(key),
+                    format_compact_value(val).into_boxed_str(),
+                )),
+            )
+        }
+        None => (LogLevel::Unknown, None),
+    };
 
     let (target_key, target) = match take_first_entry(
         &flattened,
@@ -146,6 +150,7 @@ fn parse_object_entry(
             "component",
             "name",
         ],
+        is_present,
     ) {
         Some((idx, key, val)) => {
             consumed[2] = Some(idx);
@@ -175,6 +180,7 @@ fn parse_object_entry(
             "err.message",
             "err.msg",
         ],
+        is_present,
     ) {
         Some((idx, key, val)) => {
             consumed[3] = Some(idx);
@@ -252,15 +258,33 @@ fn flatten_object<'a>(
     }
 }
 
+/// A candidate whose value is `null` carries no information, so the next
+/// candidate key is tried instead (e.g. `"level":null,"severity":"error"`).
+fn is_present(value: &Value) -> bool {
+    !value.is_null()
+}
+
+/// A level additionally needs some text: `"level":""` falls through as well.
+fn is_usable_level(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// Find the first candidate key (in priority order) that is present with a
+/// value accepted by `accept`.
 fn take_first_entry<'a>(
     flattened: &'a [(Cow<'a, str>, &'a Value)],
     candidates: &[&str],
+    accept: fn(&Value) -> bool,
 ) -> Option<(usize, &'a str, &'a Value)> {
     for &candidate in candidates {
         if let Some((idx, (actual_key, value))) = flattened
             .iter()
             .enumerate()
-            .find(|(_, (k, _))| k.eq_ignore_ascii_case(candidate))
+            .find(|(_, (k, v))| k.eq_ignore_ascii_case(candidate) && accept(v))
         {
             return Some((idx, actual_key.as_ref(), *value));
         }
@@ -461,5 +485,42 @@ mod tests {
         );
         assert!(event_obj.matches_query("event:login"));
         assert!(event_obj.matches_query("event.action:login"));
+    }
+
+    #[test]
+    fn null_and_empty_candidates_fall_through_to_the_next_key() {
+        let null_level = parse_line(1, r#"{"level":null,"severity":"error","msg":"m"}"#);
+        assert_eq!(null_level.level, LogLevel::Error);
+        assert!(null_level.matches_query("severity:error"));
+        // The skipped key stays visible as an ordinary field.
+        assert!(
+            null_level
+                .fields
+                .iter()
+                .any(|(k, v)| k.as_ref() == "level" && v.as_ref() == "null")
+        );
+
+        let empty_level = parse_line(2, r#"{"level":"","lvl":"warn","msg":"m"}"#);
+        assert_eq!(empty_level.level, LogLevel::Warn);
+
+        let null_message = parse_line(3, r#"{"level":"info","message":null,"msg":"real text"}"#);
+        assert_eq!(null_message.message.as_ref(), "real text");
+
+        let null_time_and_target = parse_line(
+            4,
+            r#"{"timestamp":null,"time":"2026-12-22T04:01:10Z","service":null,"logger":"db","msg":"m"}"#,
+        );
+        assert_eq!(
+            null_time_and_target.timestamp.as_deref(),
+            Some("2026-12-22T04:01:10Z")
+        );
+        assert_eq!(null_time_and_target.target.as_deref(), Some("db"));
+
+        // Nothing usable anywhere: same result as a missing level.
+        let all_null = parse_line(5, r#"{"level":null,"severity":null,"msg":"m"}"#);
+        assert_eq!(all_null.level, LogLevel::Unknown);
+        // An empty message is still a message.
+        let empty_message = parse_line(6, r#"{"level":"info","message":"","msg":"other"}"#);
+        assert_eq!(empty_message.message.as_ref(), "");
     }
 }

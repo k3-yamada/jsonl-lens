@@ -63,6 +63,7 @@ impl ParsedQuery {
 pub fn format_field_filter_token(key: &str, value: &str) -> String {
     let key_needs_quotes = key.is_empty()
         || key.starts_with('-')
+        || key.bytes().all(|b| b.is_ascii_digit())
         || key
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\\'));
@@ -73,6 +74,8 @@ pub fn format_field_filter_token(key: &str, value: &str) -> String {
     };
 
     let value_needs_quotes = value.is_empty()
+        || value.starts_with(':')
+        || value.starts_with("//")
         || value
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\\'));
@@ -235,6 +238,31 @@ fn extract_chars(slice: &[PieceAtom]) -> String {
         .collect()
 }
 
+/// Whether an unquoted token that contains `:` is ordinary text rather than a
+/// `key:value` filter, so that pasting such text finds it (#49):
+/// - `core::fmt` (the value starts with another `:`)
+/// - `http://x/y` (the value starts with `//`)
+/// - `10:30`, `12:34:56` (the key is only digits)
+///
+/// Quoting any of the deciding characters keeps the field meaning, e.g.
+/// `"200":5` or `url:"//cdn/x"`. `key=value` is always a field filter.
+fn is_plain_text_with_separator(slice: &[PieceAtom], sep_idx: usize) -> bool {
+    if !matches!(slice[sep_idx], PieceAtom::Char(':', false)) {
+        return false;
+    }
+    let unquoted = |atom: Option<&PieceAtom>, wanted: char| matches!(atom, Some(PieceAtom::Char(c, false)) if *c == wanted);
+    let value = &slice[sep_idx + 1..];
+    if unquoted(value.first(), ':') {
+        return true;
+    }
+    if unquoted(value.first(), '/') && unquoted(value.get(1), '/') {
+        return true;
+    }
+    slice[..sep_idx]
+        .iter()
+        .all(|atom| matches!(atom, PieceAtom::Char(c, false) if c.is_ascii_digit()))
+}
+
 fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
     let mut slice = piece.atoms.as_slice();
     if slice.is_empty() {
@@ -256,6 +284,7 @@ fn parse_token(piece: &RawPiece) -> Option<QueryToken> {
 
     if let Some(idx) = sep_idx
         && idx > 0
+        && !is_plain_text_with_separator(slice, idx)
     {
         let key = extract_chars(&slice[..idx]);
         let value = extract_chars(&slice[idx + 1..]);
@@ -421,5 +450,65 @@ mod tests {
         let neg = ParsedQuery::parse(r#"-"say \"hi\"""#);
         assert!(!neg.matches(&with_quotes));
         assert!(neg.matches(&without_quotes));
+    }
+
+    #[test]
+    fn colon_text_that_is_not_a_field_filter_is_searched_as_plain_text() {
+        let rust_path = parse_line(
+            1,
+            r#"{"level":"ERROR","msg":"core::fmt failed in std::io::Error"}"#,
+        );
+        let clock = parse_line(2, r#"{"level":"INFO","msg":"at 10:30 ok, done 12:34:56"}"#);
+        let url = parse_line(
+            3,
+            r#"{"level":"INFO","msg":"see http://x/y","url":"http://x/y"}"#,
+        );
+
+        // Unquoted text containing `:` is found as written (#49).
+        assert!(rust_path.matches_query("core::fmt"));
+        assert!(rust_path.matches_query("std::io::Error"));
+        assert!(!clock.matches_query("core::fmt"));
+        assert!(clock.matches_query("10:30"));
+        assert!(clock.matches_query("12:34:56"));
+        assert!(!rust_path.matches_query("10:30"));
+        assert!(url.matches_query("http://x/y"));
+        assert!(!clock.matches_query("http://x/y"));
+
+        // Negation still applies to the whole text.
+        assert!(!rust_path.matches_query("-core::fmt"));
+        assert!(clock.matches_query("-core::fmt"));
+
+        // Field filters keep working, including `=` and values that contain `:`.
+        assert!(rust_path.matches_query("level:error"));
+        assert!(!clock.matches_query("level:error"));
+        assert!(url.matches_query("url=http://x/y"));
+        assert!(url.matches_query("url:http://x/y"));
+        assert!(!clock.matches_query("url=http://x/y"));
+        assert!(clock.matches_query("msg:10:30"));
+    }
+
+    #[test]
+    fn click_filter_tokens_round_trip_for_digit_keys_and_colon_values() {
+        let entry = parse_line(
+            1,
+            r#"{"level":"INFO","msg":"m","200":5,"scope":"::global","cdn":"//cdn.example/x"}"#,
+        );
+        let other = parse_line(
+            2,
+            r#"{"level":"INFO","msg":"200:5 ::global //cdn.example/x","200":6,"scope":"local","cdn":"none"}"#,
+        );
+        for (key, value) in [
+            ("200", "5"),
+            ("scope", "::global"),
+            ("cdn", "//cdn.example/x"),
+        ] {
+            let token = format_field_filter_token(key, value);
+            let query = ParsedQuery::parse(&token);
+            assert!(query.contains_positive_field_filter(key, value), "{token}");
+            assert!(query.matches(&entry), "{token}");
+            assert!(!query.matches(&other), "{token}");
+        }
+        assert_eq!(format_field_filter_token("200", "5"), r#""200":5"#);
+        assert_eq!(format_field_filter_token("status", "504"), "status:504");
     }
 }
