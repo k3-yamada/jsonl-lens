@@ -2,10 +2,14 @@
 
 const INDENT: &str = "  ";
 
-/// Re-indent `raw` JSON using its original tokens verbatim, so number spelling
-/// (`12345678901234567890123`, `1.10`), key order, duplicate keys and string
-/// escapes are all preserved exactly (#48). The layout matches
-/// `serde_json::to_string_pretty`.
+/// Re-indent `raw` JSON using its original tokens, so number spelling
+/// (`12345678901234567890123`, `1.10`), key order and duplicate keys are
+/// preserved exactly (#48). The layout matches `serde_json::to_string_pretty`.
+///
+/// The only token change is inside strings: a `\uXXXX` escape of a printable
+/// character is shown as that character (as `serde_json` does), so text from
+/// producers that escape non-ASCII output stays readable. The result is still
+/// valid JSON with the same value.
 ///
 /// `max_chars` stops the output once it holds at least that many characters, so
 /// the cost stays bounded for huge lines; the returned flag tells whether the
@@ -24,6 +28,15 @@ pub fn pretty_print_raw_json(raw: &str, max_chars: Option<usize>) -> (String, bo
             return (out, true);
         }
         if in_string {
+            if !escaped
+                && ch == '\\'
+                && let Some((decoded, rest)) = decode_printable_unicode_escape(chars.clone())
+            {
+                chars = rest;
+                out.push(decoded);
+                emitted += 1;
+                continue;
+            }
             out.push(ch);
             emitted += 1;
             if escaped {
@@ -79,6 +92,44 @@ pub fn pretty_print_raw_json(raw: &str, max_chars: Option<usize>) -> (String, bo
     (out, false)
 }
 
+type JsonChars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// `chars` is positioned right after a backslash inside a string. If a
+/// `uXXXX` escape (or a surrogate pair of two) follows and encodes a printable
+/// character that needs no escaping, return it with the iterator advanced past
+/// the escape. Control characters, `"` and `\` stay escaped.
+fn decode_printable_unicode_escape(mut chars: JsonChars<'_>) -> Option<(char, JsonChars<'_>)> {
+    fn hex4(chars: &mut JsonChars<'_>) -> Option<u32> {
+        if chars.next()? != 'u' {
+            return None;
+        }
+        let mut unit = 0u32;
+        for _ in 0..4 {
+            unit = unit * 16 + chars.next()?.to_digit(16)?;
+        }
+        Some(unit)
+    }
+
+    let first = hex4(&mut chars)?;
+    let code_point = if (0xD800..0xDC00).contains(&first) {
+        if chars.next()? != '\\' {
+            return None;
+        }
+        let second = hex4(&mut chars)?;
+        if !(0xDC00..0xE000).contains(&second) {
+            return None;
+        }
+        0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+    } else {
+        first
+    };
+    let decoded = char::from_u32(code_point)?;
+    if decoded.is_control() || decoded == '"' || decoded == '\\' {
+        return None;
+    }
+    Some((decoded, chars))
+}
+
 fn push_newline(out: &mut String, depth: usize) -> usize {
     out.push('\n');
     for _ in 0..depth {
@@ -123,11 +174,36 @@ mod tests {
 
     #[test]
     fn leaves_string_contents_untouched() {
-        let raw = r#"{"msg":"a, b: {c} [d] \"q\" \\ \u65e5 tab\t","k:ey":"  spaced  "}"#;
+        let raw = r#"{"msg":"a, b: {c} [d] \"q\" \\ tab\t","k:ey":"  spaced  "}"#;
         assert_eq!(
             pretty(raw),
-            "{\n  \"msg\": \"a, b: {c} [d] \\\"q\\\" \\\\ \\u65e5 tab\\t\",\n  \"k:ey\": \"  spaced  \"\n}"
+            "{\n  \"msg\": \"a, b: {c} [d] \\\"q\\\" \\\\ tab\\t\",\n  \"k:ey\": \"  spaced  \"\n}"
         );
+    }
+
+    #[test]
+    fn shows_escaped_printable_characters_readably_and_keeps_the_value() {
+        // Producers such as Python's default `json.dumps` escape all non-ASCII text.
+        let raw = r#"{"message":"\u65e5\u672c\u8a9e \ud83d\ude00 caf\u00e9","key\u540d":1}"#;
+        let shown = pretty(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"message\": \"\u{65e5}\u{672c}\u{8a9e} \u{1f600} caf\u{e9}\",\n  \"key\u{540d}\": 1\n}"
+        );
+
+        // Escapes that are needed for valid JSON, or are not a real escape, stay as written.
+        let kept = r#"{"a":"\u0000 \u001b \u0022 \u005c \ud83d alone","b":"\\u65e5","c":"\u12"}"#;
+        assert_eq!(
+            pretty(kept),
+            "{\n  \"a\": \"\\u0000 \\u001b \\u0022 \\u005c \\ud83d alone\",\n  \"b\": \"\\\\u65e5\",\n  \"c\": \"\\u12\"\n}"
+        );
+
+        // Both spellings are the same JSON value.
+        for doc in [raw, r#"{"a":"\u0000 \u001b \u0022 \u005c","b":"\\u65e5"}"#] {
+            let before: serde_json::Value = serde_json::from_str(doc).unwrap();
+            let after: serde_json::Value = serde_json::from_str(&pretty(doc)).unwrap();
+            assert_eq!(before, after);
+        }
     }
 
     #[test]
