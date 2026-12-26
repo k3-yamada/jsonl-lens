@@ -257,6 +257,7 @@ impl LogInspectorView {
             div()
                 .flex()
                 .items_center()
+                .whitespace_nowrap()
                 .text_color(rgb(theme::TEXT_PRIMARY))
                 .when(!before.is_empty(), |el| el.child(before))
                 .when_some(mid, |el, (segment, is_marked)| {

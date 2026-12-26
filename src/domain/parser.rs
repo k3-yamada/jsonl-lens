@@ -162,6 +162,7 @@ fn parse_object_entry(
         None => (
             None,
             map.get("service")
+                .filter(|v| is_present(v))
                 .map(|v| format_compact_value(v).into_boxed_str()),
         ),
     };
@@ -190,10 +191,11 @@ fn parse_object_entry(
             )
         }
         None => {
-            let fallback = map
-                .get("event")
-                .or_else(|| map.get("error"))
-                .or_else(|| map.get("err"))
+            // A `null` fallback is skipped like a `null` candidate above.
+            let fallback = ["event", "error", "err"]
+                .into_iter()
+                .filter_map(|key| map.get(key))
+                .find(|v| is_present(v))
                 .map(|v| format_compact_value(v).into_boxed_str())
                 .unwrap_or_else(|| trimmed.into());
             (None, fallback)
@@ -515,6 +517,17 @@ mod tests {
             Some("2026-12-22T04:01:10Z")
         );
         assert_eq!(null_time_and_target.target.as_deref(), Some("db"));
+
+        // The object-valued fallbacks skip `null` too (review of #52).
+        let null_service = parse_line(7, r#"{"service":null,"msg":"hello"}"#);
+        assert_eq!(null_service.target, None);
+        let null_event = parse_line(8, r#"{"event":null,"error":{"code":"E1"}}"#);
+        assert_eq!(null_event.message.as_ref(), r#"{"code":"E1"}"#);
+        let null_error_only = r#"{"error":null,"level":"info"}"#;
+        assert_eq!(
+            parse_line(9, null_error_only).message.as_ref(),
+            null_error_only
+        );
 
         // Nothing usable anywhere: same result as a missing level.
         let all_null = parse_line(5, r#"{"level":null,"severity":null,"msg":"m"}"#);
