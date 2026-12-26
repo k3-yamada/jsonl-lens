@@ -79,7 +79,12 @@ fn main() {
     }
 
     let mut session = LogSession::from_entries(entries);
-    for query in ["zzz", "latency_ms:500", "service:checkout region:ap"] {
+    for query in [
+        "zzz",
+        "latency_ms:500",
+        "service:checkout region:ap",
+        "localhost:8080",
+    ] {
         let start = Instant::now();
         session.set_query(query);
         let elapsed = start.elapsed();
