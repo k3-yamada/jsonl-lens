@@ -404,7 +404,12 @@ impl LogInspectorView {
                                 let ts = entry
                                     .timestamp
                                     .as_deref()
-                                    .map(format_short_timestamp)
+                                    .map(|raw| {
+                                        single_line_preview(
+                                            &format_short_timestamp(raw),
+                                            ROW_PREVIEW_MAX_CHARS,
+                                        )
+                                    })
                                     .unwrap_or_else(|| "—".to_string());
                                 // Rows have a fixed height: every cell is a single clipped
                                 // line so long or multi-line values never spill into
@@ -440,6 +445,7 @@ impl LogInspectorView {
                                             div()
                                                 .w(line_number_width)
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_MUTED))

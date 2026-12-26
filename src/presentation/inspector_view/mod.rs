@@ -175,14 +175,18 @@ impl LogInspectorView {
                     })
                     .await;
                 let ok = this.update(cx, |view, cx| {
-                    if !view.follow_mode {
-                        return;
-                    }
                     match result {
                         Ok(Some((update, receipt))) => {
-                            view.apply_follow_update(update, receipt, cx);
+                            if view.follow_mode {
+                                view.apply_follow_update(update, receipt, cx);
+                            } else {
+                                Self::discard_follow_update(update, cx);
+                            }
                         }
                         Ok(None) => {}
+                        // A (re)load re-reads the file and reports its own errors, so a
+                        // transient poll error (e.g. mid-rotation) is not shown over it.
+                        Err(_) if !view.follow_mode || view.loading => {}
                         Err(err) => {
                             view.apply_log_update(LogUpdate::Error(err), cx);
                             cx.notify();
@@ -209,6 +213,7 @@ impl LogInspectorView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.loading || !self.source.commit_follow(receipt) {
+            Self::discard_follow_update(update, cx);
             return false;
         }
         match update {
@@ -225,6 +230,17 @@ impl LogInspectorView {
         }
         cx.notify();
         true
+    }
+
+    /// Drop a follow update that will not be shown. A `Replace` can hold a whole
+    /// file, so it is freed off the UI thread like replaced entries are.
+    fn discard_follow_update(update: PolledUpdate, cx: &mut Context<Self>) {
+        if let PolledUpdate::Replace(prepared) = update {
+            cx.background_spawn(async move {
+                drop(prepared);
+            })
+            .detach();
+        }
     }
 
     fn apply_replaced_entries(

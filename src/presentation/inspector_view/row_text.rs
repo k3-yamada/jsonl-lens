@@ -11,15 +11,29 @@ const ELLIPSIS: char = '\u{2026}';
 /// Reduce `text` to one short line for a list row: the first non-blank line,
 /// capped at `max_chars` characters. A trailing ellipsis marks omitted text.
 /// The full text stays available in the detail pane.
+///
+/// Only the shown part is scanned, so a huge value without any line break
+/// costs the same as a short one on every frame.
 pub(super) fn single_line_preview(text: &str, max_chars: usize) -> String {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let first = lines.next().unwrap_or("");
-    let has_more_lines = lines.next().is_some();
-
-    let mut out = String::with_capacity(first.len().min(max_chars * 3) + 3);
-    let mut chars = first.chars();
-    out.extend(chars.by_ref().take(max_chars));
-    if has_more_lines || chars.next().is_some() {
+    let text = text.trim_start();
+    let mut out = String::with_capacity(text.len().min(max_chars * 3) + 3);
+    let mut rest = text.chars();
+    let mut shown = 0usize;
+    let omitted = loop {
+        match rest.next() {
+            None => break false,
+            // `\r` alone also ends the line; text after the break counts as omitted
+            // only if it is not blank.
+            Some('\n' | '\r') => break !rest.as_str().trim_start().is_empty(),
+            Some(_) if shown == max_chars => break true,
+            Some(ch) => {
+                out.push(ch);
+                shown += 1;
+            }
+        }
+    };
+    out.truncate(out.trim_end().len());
+    if omitted {
         out.push(ELLIPSIS);
     }
     out
@@ -59,6 +73,9 @@ mod tests {
         );
         // A trailing newline alone does not count as omitted text.
         assert_eq!(single_line_preview("only line\n", 400), "only line");
+        // A lone carriage return ends the line as well.
+        assert_eq!(single_line_preview("first\rsecond", 400), "first\u{2026}");
+        assert_eq!(single_line_preview("only line \r\n \n", 400), "only line");
     }
 
     #[test]
@@ -68,6 +85,10 @@ mod tests {
         assert_eq!(preview.chars().count(), 401);
         assert!(preview.ends_with('\u{2026}'));
         assert!(!preview.contains('\n'));
+
+        // Exactly at the limit: nothing omitted, no ellipsis.
+        assert_eq!(single_line_preview("abcde", 5), "abcde");
+        assert_eq!(single_line_preview("abcdef", 5), "abcde\u{2026}");
     }
 
     #[test]

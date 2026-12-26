@@ -782,6 +782,7 @@ async fn follow_updates_racing_with_reload_are_neither_lost_nor_duplicated(
     cx: &mut TestAppContext,
 ) {
     use super::PolledUpdate;
+    use crate::usecase::session::PreparedEntries;
 
     fn append_error_lines(path: &std::path::Path, start: usize, count: usize) {
         let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
@@ -858,5 +859,22 @@ async fn follow_updates_racing_with_reload_are_neither_lost_nor_duplicated(
         view.read_with(cx, |v, _| v.selected_entry().map(|e| e.line_number)),
         Some(3_011)
     );
+    assert!(file_source.poll_follow().unwrap().is_none());
+
+    // A rotation (`Replace`) that arrives during a reload is dropped without being
+    // committed as well, and the reload result is what ends up on screen.
+    std::fs::write(guard.path(), make_error_lines(1, 4)).unwrap();
+    let rotated = file_source.poll_follow().unwrap().expect("truncation");
+    let prepared = match rotated.update {
+        LogUpdate::Replace(entries) => PreparedEntries::from_vec(entries),
+        other => panic!("expected Replace, got {other:?}"),
+    };
+    view.update(cx, |v, cx| v.reload_async(cx));
+    let applied = view.update(cx, |v, cx| {
+        v.apply_follow_update(PolledUpdate::Replace(prepared), rotated.receipt, cx)
+    });
+    assert!(!applied);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.filtered_len()), 4);
     assert!(file_source.poll_follow().unwrap().is_none());
 }
